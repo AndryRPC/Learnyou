@@ -24,12 +24,14 @@ jobs:
       - name: Clonar plantilla oficial Sherpa-ONNX
         run: |
           git clone --depth 1 https://github.com/k2-fsa/sherpa-onnx.git sherpa-onnx
-          mkdir -p sherpa-onnx/android/SherpaOnnxVadAsr/app/src/main/java/com/k2fsa/sherpa/onnx
-          cp sherpa-onnx/sherpa-onnx/kotlin-api/*.kt sherpa-onnx/android/SherpaOnnxVadAsr/app/src/main/java/com/k2fsa/sherpa/onnx/
+          DEST="sherpa-onnx/android/SherpaOnnxVadAsr/app/src/main/java/com/k2fsa/sherpa/onnx"
+          mkdir -p "$DEST"
+          rm -f "$DEST"/*.kt
+          cp sherpa-onnx/sherpa-onnx/kotlin-api/*.kt "$DEST"/
 
       - name: Descargar librerias nativas arm64-v8a
         run: |
-          AAR_URL=$(curl -fsSL "https://api.github.com/repos/k2-fsa/sherpa-onnx/releases?per_page=10" | grep -oE 'https://[^"]+sherpa-onnx-[0-9.]+\.aar' | head -n 1)
+          AAR_URL=$(curl -fsSL "https://api.github.com/repos/k2-fsa/sherpa-onnx/releases?per_page=30" | grep -oE 'https://[^"]+sherpa-onnx-v?[0-9.]+\.aar' | head -n 1)
           curl -fL -o sherpa-onnx.aar "$AAR_URL"
           unzip -q sherpa-onnx.aar "jni/arm64-v8a/*" -d aar_tmp
           mkdir -p sherpa-onnx/android/SherpaOnnxVadAsr/app/src/main/jniLibs/arm64-v8a
@@ -41,20 +43,20 @@ jobs:
           rm -rf "$ASSETS"/*
           mkdir -p "$ASSETS/es-asr" "$ASSETS/ced-tiny"
 
-          curl -L -o "$ASSETS/silero_vad.onnx" \
+          curl -fL -o "$ASSETS/silero_vad.onnx" \
             https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx
 
-          curl -L -o "$ASSETS/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx" \
+          curl -fL -o "$ASSETS/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx" \
             https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx
 
-          curl -L -o "$ASSETS/es-asr/model.int8.onnx" \
+          curl -fL -o "$ASSETS/es-asr/model.int8.onnx" \
             https://huggingface.co/csukuangfj/sherpa-onnx-nemo-fast-conformer-ctc-es-1424-int8/resolve/main/model.int8.onnx
-          curl -L -o "$ASSETS/es-asr/tokens.txt" \
+          curl -fL -o "$ASSETS/es-asr/tokens.txt" \
             https://huggingface.co/csukuangfj/sherpa-onnx-nemo-fast-conformer-ctc-es-1424-int8/resolve/main/tokens.txt
 
-          curl -L -o "$ASSETS/ced-tiny/model.int8.onnx" \
+          curl -fL -o "$ASSETS/ced-tiny/model.int8.onnx" \
             https://huggingface.co/k2-fsa/sherpa-onnx-ced-tiny-audio-tagging-2024-04-19/resolve/main/model.int8.onnx
-          curl -L -o "$ASSETS/ced-tiny/class_labels_indices.csv" \
+          curl -fL -o "$ASSETS/ced-tiny/class_labels_indices.csv" \
             https://huggingface.co/k2-fsa/sherpa-onnx-ced-tiny-audio-tagging-2024-04-19/resolve/main/class_labels_indices.csv
 
       - name: Inyectar codigo personalizado
