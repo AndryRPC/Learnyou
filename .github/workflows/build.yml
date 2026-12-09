@@ -127,6 +127,11 @@ jobs:
               fun eliminar(id: Long) {
                   writableDatabase.delete("eventos_pendientes", "id = ?", arrayOf(id.toString()))
               }
+              fun contar(): Int {
+                  readableDatabase.rawQuery("SELECT COUNT(*) FROM eventos_pendientes", null).use { c ->
+                      return if (c.moveToFirst()) c.getInt(0) else 0
+                  }
+              }
           }
           EOF
 
@@ -165,6 +170,8 @@ jobs:
                   const val ACTION_STOP = "STOP_OIDO"
                   const val CHANNEL_ID = "oido_memoria_canal"
                   val corriendo = AtomicBoolean(false)
+                  @Volatile var ultimoEstado: String = "Servicio detenido"
+                  @Volatile var ultimoEnvio: String = "Sin envios aun"
               }
 
               private var wakeLock: PowerManager.WakeLock? = null
@@ -179,6 +186,7 @@ jobs:
                       return START_NOT_STICKY
                   }
                   if (corriendo.compareAndSet(false, true)) {
+                      ultimoEstado = "Cargando modelos..."
                       crearCanalNotificacion()
                       startForeground(101, construirNotificacion("Escuchando en segundo plano..."))
                       adquirirWakeLock()
@@ -195,86 +203,91 @@ jobs:
 
               private fun buclePrincipalAudio() {
                   val prefs = getSharedPreferences("oido_prefs", Context.MODE_PRIVATE)
-                  val supabaseUrl = prefs.getString("supabase_url", "")?.trim()?.trimEnd('/') ?: ""
-                  val claveSecreta = prefs.getString("clave", "")?.trim() ?: ""
-                  val umbralVoz = prefs.getFloat("umbral_voz", 0.55f)
+                  val umbralVoz = prefs.getFloat("umbral_voz", 0.50f)
                   val miVoz = cargarHuellaVocal()
                   val colaDb = ColaOfflineDb(this)
 
-                  val vad = Vad(
-                      assetManager = assets,
-                      config = VadModelConfig(
-                          sileroVadModelConfig = SileroVadModelConfig(
-                              model = "silero_vad.onnx",
-                              threshold = 0.5f,
-                              minSilenceDuration = 0.6f,
-                              minSpeechDuration = 0.3f,
-                              windowSize = 512
-                          ),
-                          sampleRate = 16000,
-                          numThreads = 1,
-                          provider = "cpu"
-                      )
-                  )
+                  var vad: Vad? = null
+                  var speakerExtractor: SpeakerEmbeddingExtractor? = null
+                  var recognizer: OfflineRecognizer? = null
+                  var audioTagging: AudioTagging? = null
+                  var recorder: AudioRecord? = null
 
-                  val speakerExtractor = SpeakerEmbeddingExtractor(
-                      assetManager = assets,
-                      config = SpeakerEmbeddingExtractorConfig(
-                          model = "3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",
-                          numThreads = 1,
-                          provider = "cpu"
-                      )
-                  )
-
-                  val recognizer = OfflineRecognizer(
-                      assetManager = assets,
-                      config = OfflineRecognizerConfig(
-                          featConfig = FeatureConfig(sampleRate = 16000, featureDim = 80),
-                          modelConfig = OfflineModelConfig(
-                              nemo = OfflineNemoEncDecCtcModelConfig(model = "es-asr/model.int8.onnx"),
-                              tokens = "es-asr/tokens.txt",
-                              numThreads = 2,
+                  try {
+                      vad = Vad(
+                          assetManager = assets,
+                          config = VadModelConfig(
+                              sileroVadModelConfig = SileroVadModelConfig(
+                                  model = "silero_vad.onnx",
+                                  threshold = 0.5f,
+                                  minSilenceDuration = 0.6f,
+                                  minSpeechDuration = 0.3f,
+                                  windowSize = 512
+                              ),
+                              sampleRate = 16000,
+                              numThreads = 1,
                               provider = "cpu"
                           )
                       )
-                  )
 
-                  val audioTagging = AudioTagging(
-                      config = AudioTaggingConfig(
-                          model = AudioTaggingModelConfig(
-                              ced = "ced-tiny/model.int8.onnx",
+                      speakerExtractor = SpeakerEmbeddingExtractor(
+                          assetManager = assets,
+                          config = SpeakerEmbeddingExtractorConfig(
+                              model = "3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",
                               numThreads = 1,
                               provider = "cpu"
+                          )
+                      )
+
+                      recognizer = OfflineRecognizer(
+                          assetManager = assets,
+                          config = OfflineRecognizerConfig(
+                              featConfig = FeatureConfig(sampleRate = 16000, featureDim = 80),
+                              modelConfig = OfflineModelConfig(
+                                  nemo = OfflineNemoEncDecCtcModelConfig(model = "es-asr/model.int8.onnx"),
+                                  tokens = "es-asr/tokens.txt",
+                                  numThreads = 2,
+                                  provider = "cpu"
+                              )
+                          )
+                      )
+
+                      audioTagging = AudioTagging(
+                          config = AudioTaggingConfig(
+                              model = AudioTaggingModelConfig(
+                                  ced = "ced-tiny/model.int8.onnx",
+                                  numThreads = 1,
+                                  provider = "cpu"
+                              ),
+                              labels = "ced-tiny/class_labels_indices.csv",
+                              topK = 3
                           ),
-                          labels = "ced-tiny/class_labels_indices.csv",
-                          topK = 2
-                      ),
-                      assetManager = assets
-                  )
+                          assetManager = assets
+                      )
 
-                  val sampleRate = 16000
-                  val minBuf = AudioRecord.getMinBufferSize(
-                      sampleRate,
-                      AudioFormat.CHANNEL_IN_MONO,
-                      AudioFormat.ENCODING_PCM_16BIT
-                  )
-                  val recorder = AudioRecord(
-                      MediaRecorder.AudioSource.MIC,
-                      sampleRate,
-                      AudioFormat.CHANNEL_IN_MONO,
-                      AudioFormat.ENCODING_PCM_16BIT,
-                      maxOf(minBuf, 4096)
-                  )
+                      val sampleRate = 16000
+                      val minBuf = AudioRecord.getMinBufferSize(
+                          sampleRate,
+                          AudioFormat.CHANNEL_IN_MONO,
+                          AudioFormat.ENCODING_PCM_16BIT
+                      )
+                      recorder = AudioRecord(
+                          MediaRecorder.AudioSource.MIC,
+                          sampleRate,
+                          AudioFormat.CHANNEL_IN_MONO,
+                          AudioFormat.ENCODING_PCM_16BIT,
+                          maxOf(minBuf, 4096)
+                      )
 
-                  val readBuffer = ShortArray(512)
-                  val bufferSonidos = FloatArray(sampleRate * 2)
-                  var posSonidos = 0
-                  val ultimoSonidoTs = mutableMapOf<String, Long>()
-                  var ultimoSyncMs = 0L
+                      val readBuffer = ShortArray(512)
+                      val bufferSonidos = FloatArray(sampleRate * 2)
+                      var posSonidos = 0
+                      val ultimoSonidoTs = mutableMapOf<String, Long>()
+                      var ultimoSyncMs = 0L
 
-                  recorder.startRecording()
+                      recorder.startRecording()
+                      ultimoEstado = "Escuchando activamente..."
 
-                  try {
                       while (corriendo.get()) {
                           val leidos = recorder.read(readBuffer, 0, readBuffer.size)
                           if (leidos <= 0) continue
@@ -309,6 +322,7 @@ jobs:
                                   asrStream.release()
 
                                   if (texto.length >= 2) {
+                                      ultimoEstado = "Voz (${(similitud * 100).toInt()}%): $texto"
                                       val json = JSONObject().apply {
                                           put("tipo", "voz")
                                           put("hablante", "yo")
@@ -319,6 +333,8 @@ jobs:
                                       }
                                       colaDb.encolar(json.toString())
                                   }
+                              } else {
+                                  ultimoEstado = "Otra voz (${(similitud * 100).toInt()}%)"
                               }
                           }
 
@@ -330,18 +346,19 @@ jobs:
                           if (posSonidos >= bufferSonidos.size) {
                               val tagStream = audioTagging.createStream()
                               tagStream.acceptWaveform(bufferSonidos, sampleRate)
-                              val eventos = audioTagging.compute(tagStream, topK = 2)
+                              val eventos = audioTagging.compute(tagStream, topK = 3)
                               tagStream.release()
                               posSonidos = 0
 
                               val ahora = System.currentTimeMillis()
                               val detectados = mutableListOf<String>()
                               for (ev in eventos) {
-                                  if (ev.prob > 0.70f && ev.name != "Speech" && ev.name != "Silence") {
+                                  if (ev.prob > 0.30f && ev.name != "Speech" && ev.name != "Silence" && ev.name != "Inside, small room") {
                                       val prev = ultimoSonidoTs[ev.name] ?: 0L
-                                      if (ahora - prev > 15_000L) {
+                                      if (ahora - prev > 10_000L) {
                                           ultimoSonidoTs[ev.name] = ahora
                                           detectados.add(ev.name)
+                                          ultimoEstado = "Sonido: ${ev.name} (${(ev.prob * 100).toInt()}%)"
                                       }
                                   }
                               }
@@ -357,23 +374,33 @@ jobs:
                           }
 
                           val ahoraSync = System.currentTimeMillis()
-                          if (supabaseUrl.isNotEmpty() && claveSecreta.isNotEmpty() && ahoraSync - ultimoSyncMs > 5000L) {
+                          if (ahoraSync - ultimoSyncMs > 4000L) {
                               ultimoSyncMs = ahoraSync
-                              sincronizarCola(colaDb, "$supabaseUrl/functions/v1/ingestar-evento", claveSecreta)
+                              val urlActual = prefs.getString("supabase_url", "")?.trim()?.trimEnd('/') ?: ""
+                              val claveActual = prefs.getString("clave", "")?.trim() ?: ""
+                              if (urlActual.isEmpty() || claveActual.isEmpty()) {
+                                  ultimoEnvio = "Falta URL o Clave (en cola: ${colaDb.contar()})"
+                              } else {
+                                  sincronizarCola(colaDb, "$urlActual/functions/v1/ingestar-evento", claveActual)
+                              }
                           }
                       }
+                  } catch (e: Throwable) {
+                      ultimoEstado = "Error: ${e.message}"
                   } finally {
-                      recorder.stop()
-                      recorder.release()
-                      vad.release()
-                      speakerExtractor.release()
-                      recognizer.release()
-                      audioTagging.release()
+                      try { recorder?.stop() } catch (_: Exception) {}
+                      try { recorder?.release() } catch (_: Exception) {}
+                      try { vad?.release() } catch (_: Exception) {}
+                      try { speakerExtractor?.release() } catch (_: Exception) {}
+                      try { recognizer?.release() } catch (_: Exception) {}
+                      try { audioTagging?.release() } catch (_: Exception) {}
+                      corriendo.set(false)
                   }
               }
 
               private fun sincronizarCola(db: ColaOfflineDb, endpoint: String, token: String) {
                   val pendientes = db.obtenerLote(15)
+                  if (pendientes.isEmpty()) return
                   for ((id, payload) in pendientes) {
                       try {
                           val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
@@ -389,10 +416,13 @@ jobs:
                           conn.disconnect()
                           if (code in 200..299) {
                               db.eliminar(id)
+                              ultimoEnvio = "Enviado OK (HTTP $code) | Cola: ${db.contar()}"
                           } else {
+                              ultimoEnvio = "Rechazado HTTP $code | Cola: ${db.contar()}"
                               break
                           }
-                      } catch (_: Exception) {
+                      } catch (e: Exception) {
+                          ultimoEnvio = "Sin red (${e.javaClass.simpleName}) | Cola: ${db.contar()}"
                           break
                       }
                   }
@@ -430,6 +460,7 @@ jobs:
 
               private fun detenerTodo() {
                   corriendo.set(false)
+                  ultimoEstado = "Servicio detenido"
                   wakeLock?.let { if (it.isHeld) it.release() }
                   wakeLock = null
               }
@@ -480,6 +511,8 @@ jobs:
           import android.media.MediaRecorder
           import android.os.Build
           import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
           import android.widget.Button
           import android.widget.EditText
           import android.widget.LinearLayout
@@ -491,6 +524,19 @@ jobs:
           class MainActivity : Activity() {
 
               private lateinit var statusText: TextView
+              private val handler = Handler(Looper.getMainLooper())
+              private var grabandoVoz = false
+
+              private val refrescoUi = object : Runnable {
+                  override fun run() {
+                      if (!grabandoVoz) {
+                          val tieneVoz = File(filesDir, "mi_voz.vec").exists()
+                          val vozInfo = if (tieneVoz) "Huella vocal: Lista" else "Huella vocal: Falta grabar"
+                          statusText.text = "$vozInfo\nEstado: ${OidoForegroundService.ultimoEstado}\nNube: ${OidoForegroundService.ultimoEnvio}"
+                      }
+                      handler.postDelayed(this, 1500L)
+                  }
+              }
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
@@ -524,7 +570,7 @@ jobs:
                               .putString("supabase_url", inputUrl.text.toString().trim())
                               .putString("clave", inputClave.text.toString().trim())
                               .apply()
-                          statusText.text = "Configuracion guardada."
+                          OidoForegroundService.ultimoEnvio = "Configuracion guardada"
                       }
                   }
 
@@ -547,7 +593,6 @@ jobs:
                               } else {
                                   startService(i)
                               }
-                              statusText.text = "Servicio activo. Ya puedes bloquear la pantalla."
                           }
                       }
                   }
@@ -559,13 +604,11 @@ jobs:
                               action = OidoForegroundService.ACTION_STOP
                           }
                           startService(i)
-                          statusText.text = "Servicio detenido."
                       }
                   }
 
                   statusText = TextView(this).apply {
-                      val tieneVoz = File(filesDir, "mi_voz.vec").exists()
-                      text = if (tieneVoz) "Huella vocal lista." else "Falta grabar huella vocal."
+                      textSize = 15f
                       setPadding(0, 32, 0, 0)
                   }
 
@@ -581,6 +624,12 @@ jobs:
                   setContentView(root)
 
                   verificarPermisos()
+                  handler.post(refrescoUi)
+              }
+
+              override fun onDestroy() {
+                  handler.removeCallbacks(refrescoUi)
+                  super.onDestroy()
               }
 
               private fun verificarPermisos(): Boolean {
@@ -601,6 +650,7 @@ jobs:
               }
 
               private fun grabarHuellaVocal() {
+                  grabandoVoz = true
                   statusText.text = "Habla normal durante 8 segundos..."
                   Thread {
                       val sampleRate = 16000
@@ -643,7 +693,7 @@ jobs:
                           for (v in emb) dos.writeFloat(v)
                       }
                       runOnUiThread {
-                          statusText.text = "Huella vocal guardada (${emb.size} dims)."
+                          grabandoVoz = false
                       }
                   }.start()
               }
