@@ -32,11 +32,11 @@ jobs:
           mkdir -p sherpa-onnx/android/SherpaOnnxVadAsr/app/src/main/jniLibs/arm64-v8a
           cp aar_tmp/jni/arm64-v8a/*.so sherpa-onnx/android/SherpaOnnxVadAsr/app/src/main/jniLibs/arm64-v8a/
 
-      - name: Descargar los 4 modelos ligeros int8 en assets
+      - name: Descargar modelos Whisper-base int8 y auxiliares
         run: |
           ASSETS="sherpa-onnx/android/SherpaOnnxVadAsr/app/src/main/assets"
           rm -rf "$ASSETS"/*
-          mkdir -p "$ASSETS/es-asr" "$ASSETS/ced-tiny"
+          mkdir -p "$ASSETS/whisper-base" "$ASSETS/ced-tiny"
 
           curl -fL -o "$ASSETS/silero_vad.onnx" \
             https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx
@@ -44,10 +44,12 @@ jobs:
           curl -fL -o "$ASSETS/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx" \
             https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx
 
-          curl -fL -o "$ASSETS/es-asr/model.int8.onnx" \
-            https://huggingface.co/csukuangfj/sherpa-onnx-nemo-fast-conformer-ctc-es-1424-int8/resolve/main/model.int8.onnx
-          curl -fL -o "$ASSETS/es-asr/tokens.txt" \
-            https://huggingface.co/csukuangfj/sherpa-onnx-nemo-fast-conformer-ctc-es-1424-int8/resolve/main/tokens.txt
+          curl -fL -o "$ASSETS/whisper-base/base-encoder.int8.onnx" \
+            https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-encoder.int8.onnx
+          curl -fL -o "$ASSETS/whisper-base/base-decoder.int8.onnx" \
+            https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-decoder.int8.onnx
+          curl -fL -o "$ASSETS/whisper-base/base-tokens.txt" \
+            https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-tokens.txt
 
           curl -fL -o "$ASSETS/ced-tiny/model.int8.onnx" \
             https://huggingface.co/k2-fsa/sherpa-onnx-ced-tiny-audio-tagging-2024-04-19/resolve/main/model.int8.onnx
@@ -186,9 +188,9 @@ jobs:
                       return START_NOT_STICKY
                   }
                   if (corriendo.compareAndSet(false, true)) {
-                      ultimoEstado = "Cargando modelos..."
+                      ultimoEstado = "Cargando Whisper-base..."
                       crearCanalNotificacion()
-                      startForeground(101, construirNotificacion("Escuchando en segundo plano..."))
+                      startForeground(101, construirNotificacion("Escuchando contexto completo..."))
                       adquirirWakeLock()
                       workerThread = Thread { buclePrincipalAudio() }.apply { start() }
                   }
@@ -201,9 +203,29 @@ jobs:
                   return sdf.format(Date())
               }
 
+              private fun calcularRms(muestras: FloatArray): Float {
+                  if (muestras.isEmpty()) return 0f
+                  var suma = 0.0
+                  for (v in muestras) suma += v * v
+                  return sqrt(suma / muestras.size).toFloat()
+              }
+
+              private fun esTranscripcionValida(texto: String): Boolean {
+                  val limpio = texto.trim()
+                  if (limpio.length < 3) return false
+                  val letras = limpio.count { it.isLetter() }
+                  if (letras < 3) return false
+                  val lower = limpio.lowercase(Locale.ROOT)
+                  val alucinaciones = listOf(
+                      "subtítulos", "subtitulos", "amara.org",
+                      "gracias por ver", "suscríbete", "suscribete"
+                  )
+                  return alucinaciones.none { lower.contains(it) }
+              }
+
               private fun buclePrincipalAudio() {
                   val prefs = getSharedPreferences("oido_prefs", Context.MODE_PRIVATE)
-                  val umbralVoz = prefs.getFloat("umbral_voz", 0.50f)
+                  val umbralVoz = prefs.getFloat("umbral_voz", 0.48f)
                   val miVoz = cargarHuellaVocal()
                   val colaDb = ColaOfflineDb(this)
 
@@ -219,9 +241,9 @@ jobs:
                           config = VadModelConfig(
                               sileroVadModelConfig = SileroVadModelConfig(
                                   model = "silero_vad.onnx",
-                                  threshold = 0.5f,
-                                  minSilenceDuration = 0.6f,
-                                  minSpeechDuration = 0.3f,
+                                  threshold = 0.65f,
+                                  minSilenceDuration = 0.75f,
+                                  minSpeechDuration = 0.60f,
                                   windowSize = 512
                               ),
                               sampleRate = 16000,
@@ -244,9 +266,14 @@ jobs:
                           config = OfflineRecognizerConfig(
                               featConfig = FeatureConfig(sampleRate = 16000, featureDim = 80),
                               modelConfig = OfflineModelConfig(
-                                  nemo = OfflineNemoEncDecCtcModelConfig(model = "es-asr/model.int8.onnx"),
-                                  tokens = "es-asr/tokens.txt",
-                                  numThreads = 2,
+                                  whisper = OfflineWhisperModelConfig(
+                                      encoder = "whisper-base/base-encoder.int8.onnx",
+                                      decoder = "whisper-base/base-decoder.int8.onnx",
+                                      language = "es",
+                                      task = "transcribe"
+                                  ),
+                                  tokens = "whisper-base/base-tokens.txt",
+                                  numThreads = 3,
                                   provider = "cpu"
                               )
                           )
@@ -272,11 +299,11 @@ jobs:
                           AudioFormat.ENCODING_PCM_16BIT
                       )
                       recorder = AudioRecord(
-                          MediaRecorder.AudioSource.MIC,
+                          MediaRecorder.AudioSource.VOICE_RECOGNITION,
                           sampleRate,
                           AudioFormat.CHANNEL_IN_MONO,
                           AudioFormat.ENCODING_PCM_16BIT,
-                          maxOf(minBuf, 4096)
+                          maxOf(minBuf, 8192)
                       )
 
                       val readBuffer = ShortArray(512)
@@ -286,7 +313,7 @@ jobs:
                       var ultimoSyncMs = 0L
 
                       recorder.startRecording()
-                      ultimoEstado = "Escuchando activamente..."
+                      ultimoEstado = "Escuchando todo (Whisper listo)..."
 
                       while (corriendo.get()) {
                           val leidos = recorder.read(readBuffer, 0, readBuffer.size)
@@ -299,8 +326,11 @@ jobs:
                               val segmento = vad.front().samples
                               vad.pop()
 
-                              var esYo = true
-                              var similitud = 1.0f
+                              val rms = calcularRms(segmento)
+                              if (rms < 0.008f) continue
+
+                              var hablante = "sin_huella"
+                              var similitud = 0.0f
 
                               if (miVoz != null) {
                                   val spkStream = speakerExtractor.createStream()
@@ -309,32 +339,32 @@ jobs:
                                   if (speakerExtractor.isReady(spkStream)) {
                                       val emb = speakerExtractor.compute(spkStream)
                                       similitud = similitudCoseno(miVoz, emb)
-                                      esYo = similitud >= umbralVoz
+                                      hablante = if (similitud >= umbralVoz) "yo" else "otro"
                                   }
                                   spkStream.release()
                               }
 
-                              if (esYo) {
-                                  val asrStream = recognizer.createStream()
-                                  asrStream.acceptWaveform(segmento, sampleRate)
-                                  recognizer.decode(asrStream)
-                                  val texto = recognizer.getResult(asrStream).text.trim()
-                                  asrStream.release()
+                              ultimoEstado = "Transcribiendo ($hablante)..."
+                              val asrStream = recognizer.createStream()
+                              asrStream.acceptWaveform(segmento, sampleRate)
+                              recognizer.decode(asrStream)
+                              val texto = recognizer.getResult(asrStream).text.trim()
+                              asrStream.release()
 
-                                  if (texto.length >= 2) {
-                                      ultimoEstado = "Voz (${(similitud * 100).toInt()}%): $texto"
-                                      val json = JSONObject().apply {
-                                          put("tipo", "voz")
-                                          put("hablante", "yo")
-                                          put("confianza_hablante", similitud)
-                                          put("texto", texto)
-                                          put("sonidos", JSONArray())
-                                          put("creado_en", ahoraIso())
-                                      }
-                                      colaDb.encolar(json.toString())
+                              if (esTranscripcionValida(texto)) {
+                                  val pct = (similitud * 100).toInt()
+                                  ultimoEstado = "[$hablante $pct%]: $texto"
+                                  val json = JSONObject().apply {
+                                      put("tipo", "voz")
+                                      put("hablante", hablante)
+                                      put("confianza_hablante", similitud)
+                                      put("texto", texto)
+                                      put("sonidos", JSONArray())
+                                      put("creado_en", ahoraIso())
                                   }
+                                  colaDb.encolar(json.toString())
                               } else {
-                                  ultimoEstado = "Otra voz (${(similitud * 100).toInt()}%)"
+                                  ultimoEstado = "Escuchando todo..."
                               }
                           }
 
@@ -344,33 +374,37 @@ jobs:
                               }
                           }
                           if (posSonidos >= bufferSonidos.size) {
-                              val tagStream = audioTagging.createStream()
-                              tagStream.acceptWaveform(bufferSonidos, sampleRate)
-                              val eventos = audioTagging.compute(tagStream, topK = 3)
-                              tagStream.release()
-                              posSonidos = 0
+                              val rmsSonido = calcularRms(bufferSonidos)
+                              if (rmsSonido >= 0.008f) {
+                                  val tagStream = audioTagging.createStream()
+                                  tagStream.acceptWaveform(bufferSonidos, sampleRate)
+                                  val eventos = audioTagging.compute(tagStream, topK = 3)
+                                  tagStream.release()
 
-                              val ahora = System.currentTimeMillis()
-                              val detectados = mutableListOf<String>()
-                              for (ev in eventos) {
-                                  if (ev.prob > 0.30f && ev.name != "Speech" && ev.name != "Silence" && ev.name != "Inside, small room") {
-                                      val prev = ultimoSonidoTs[ev.name] ?: 0L
-                                      if (ahora - prev > 10_000L) {
-                                          ultimoSonidoTs[ev.name] = ahora
-                                          detectados.add(ev.name)
-                                          ultimoEstado = "Sonido: ${ev.name} (${(ev.prob * 100).toInt()}%)"
+                                  val ahora = System.currentTimeMillis()
+                                  val ignorar = setOf("Speech", "Silence", "Inside, small room", "White noise", "Static")
+                                  val detectados = mutableListOf<String>()
+                                  for (ev in eventos) {
+                                      if (ev.prob > 0.35f && ev.name !in ignorar) {
+                                          val prev = ultimoSonidoTs[ev.name] ?: 0L
+                                          if (ahora - prev > 12_000L) {
+                                              ultimoSonidoTs[ev.name] = ahora
+                                              detectados.add(ev.name)
+                                              ultimoEstado = "Sonido: ${ev.name} (${(ev.prob * 100).toInt()}%)"
+                                          }
                                       }
                                   }
-                              }
-                              if (detectados.isNotEmpty()) {
-                                  val json = JSONObject().apply {
-                                      put("tipo", "sonido")
-                                      put("hablante", "entorno")
-                                      put("sonidos", JSONArray(detectados))
-                                      put("creado_en", ahoraIso())
+                                  if (detectados.isNotEmpty()) {
+                                      val json = JSONObject().apply {
+                                          put("tipo", "sonido")
+                                          put("hablante", "entorno")
+                                          put("sonidos", JSONArray(detectados))
+                                          put("creado_en", ahoraIso())
+                                      }
+                                      colaDb.encolar(json.toString())
                                   }
-                                  colaDb.encolar(json.toString())
                               }
+                              posSonidos = 0
                           }
 
                           val ahoraSync = System.currentTimeMillis()
@@ -531,7 +565,7 @@ jobs:
                   override fun run() {
                       if (!grabandoVoz) {
                           val tieneVoz = File(filesDir, "mi_voz.vec").exists()
-                          val vozInfo = if (tieneVoz) "Huella vocal: Lista" else "Huella vocal: Falta grabar"
+                          val vozInfo = if (tieneVoz) "Huella vocal: Lista (etiqueta yo/otro)" else "Huella vocal: Sin grabar (captura todo)"
                           statusText.text = "$vozInfo\nEstado: ${OidoForegroundService.ultimoEstado}\nNube: ${OidoForegroundService.ultimoEnvio}"
                       }
                       handler.postDelayed(this, 1500L)
@@ -656,7 +690,7 @@ jobs:
                       val sampleRate = 16000
                       val totalSamples = sampleRate * 8
                       val recorder = AudioRecord(
-                          MediaRecorder.AudioSource.MIC,
+                          MediaRecorder.AudioSource.VOICE_RECOGNITION,
                           sampleRate,
                           AudioFormat.CHANNEL_IN_MONO,
                           AudioFormat.ENCODING_PCM_16BIT,
