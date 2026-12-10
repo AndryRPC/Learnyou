@@ -263,9 +263,981 @@ jobs:
               private var wakeLock: PowerManager.WakeLock? = null
               private var workerThread: Thread? = null
 
-              // Filtro pasa-altos de primer orden (~160 Hz @ 16 kHz) para pasos y roce de bolsillo
               private var prevHpInput = 0f
               private var prevHpOutput = 0f
               private val alphaHighPass = 0.9409f
 
-              override fun onBind(intent: Intent?): IBinder? =
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) {
+                      detenerTodo()
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  if (corriendo.compareAndSet(false, true)) {
+                      ultimoEstado = "Cargando FastConformer ES (int8)..."
+                      crearCanalNotificacion()
+                      startForeground(101, construirNotificacion("Escuchando contexto completo..."))
+                      adquirirWakeLock()
+                      workerThread = Thread { buclePrincipalAudio() }.apply { start() }
+                  }
+                  return START_STICKY
+              }
+
+              private fun ahoraIso(): String {
+                  val sdf = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+                  sdf.timeZone = TimeZone.getTimeZone("UTC")
+                  return sdf.format(Date())
+              }
+
+              private fun horaLocalCorta(): String {
+                  val sdf = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+                  return sdf.format(Date())
+              }
+
+              private fun aplicarFiltroPasaAltos(muestras: FloatArray): FloatArray {
+                  val salida = FloatArray(muestras.size)
+                  for (i in muestras.indices) {
+                      val x = muestras[i]
+                      val y = alphaHighPass * (prevHpOutput + x - prevHpInput)
+                      prevHpInput = x
+                      prevHpOutput = y
+                      salida[i] = y.coerceIn(-1f, 1f)
+                  }
+                  return salida
+              }
+
+              private fun calcularRms(muestras: FloatArray): Float {
+                  if (muestras.isEmpty()) return 0f
+                  var suma = 0.0
+                  for (v in muestras) suma += v * v
+                  return sqrt(suma / muestras.size).toFloat()
+              }
+
+              private fun esTranscripcionValida(texto: String): Boolean {
+                  val limpio = texto.trim()
+                  if (limpio.length < 2) return false
+                  val letras = limpio.count { it.isLetter() }
+                  return letras >= 2
+              }
+
+              private fun traducirEntorno(etiqueta: String): String {
+                  val e = etiqueta.lowercase(Locale.ROOT)
+                  return when {
+                      e.contains("vehicle") || e.contains("car") || e.contains("bus") || e.contains("traffic") ->
+                          "En movimiento / vehiculo"
+                      e.contains("walk") || e.contains("footsteps") || e.contains("run") ->
+                          "Caminando (filtro bolsillo activo)"
+                      e.contains("music") || e.contains("singing") ->
+                          "Ambiente con musica"
+                      e.contains("television") ->
+                          "Audio de pantalla / TV"
+                      e.contains("keyboard") || e.contains("typing") || e.contains("mouse") ->
+                          "Oficina / computadora"
+                      else ->
+                          "Interior / entorno estable ($etiqueta)"
+                  }
+              }
+
+              private fun interpretarTurno(
+                  texto: String,
+                  hablante: String,
+                  confianzaPct: Int,
+                  entorno: String
+              ): String {
+                  val lower = texto.lowercase(Locale.ROOT)
+                  val quien = when (hablante) {
+                      "yo" -> "Tu ($confianzaPct%)"
+                      "otro" -> "Interlocutor"
+                      else -> "Voz detectada"
+                  }
+
+                  val esPregunta = texto.contains("?") ||
+                      listOf("qué ", "que ", "cómo ", "como ", "cuándo ", "cuando ", "dónde ", "donde ", "por qué ", "cuál ", "cuánto ")
+                          .any { lower.startsWith(it) || lower.contains(" $it") }
+
+                  val esAccion = listOf(
+                      "hay que", "tenemos que", "voy a", "vamos a", "tengo que",
+                      "enviar", "revisar", "hacer", "pendiente", "mañana", "recuerda",
+                      "configurar", "subir", "instalar", "probar", "llamar", "escribir"
+                  ).any { lower.contains(it) }
+
+                  val esTecnicoNegocio = listOf(
+                      "supabase", "base de datos", "tabla", "código", "codigo", "servidor",
+                      "api", "app", "modelo", "audio", "whisper", "fastconformer", "github",
+                      "apk", "crm", "whatsapp", "cliente", "propuesta", "presupuesto", "venta"
+                  ).any { lower.contains(it) }
+
+                  val tipoActo = when {
+                      esPregunta && esTecnicoNegocio -> "Consulta tecnica / proyecto"
+                      esPregunta -> "Pregunta / solicitud de aclaracion"
+                      esAccion && esTecnicoNegocio -> "Accion / tarea tecnica pendiente"
+                      esAccion -> "Compromiso / accion a realizar"
+                      esTecnicoNegocio -> "Tema tecnico / negocio"
+                      texto.length >= 90 -> "Intervencion extensa / explicacion"
+                      else -> "Comentario conversacional"
+                  }
+
+                  return "$quien · $tipoActo · $entorno"
+              }
+
+              private fun buclePrincipalAudio() {
+                  val prefs = getSharedPreferences("oido_prefs", Context.MODE_PRIVATE)
+                  val umbralVoz = prefs.getFloat("umbral_voz", 0.48f)
+                  val miVoz = cargarHuellaVocal()
+                  val colaDb = ColaOfflineDb(this)
+
+                  var vad: Vad? = null
+                  var speakerExtractor: SpeakerEmbeddingExtractor? = null
+                  var recognizer: OfflineRecognizer? = null
+                  var audioTagging: AudioTagging? = null
+                  var recorder: AudioRecord? = null
+
+                  try {
+                      vad = Vad(
+                          assetManager = assets,
+                          config = VadModelConfig(
+                              sileroVadModelConfig = SileroVadModelConfig(
+                                  model = "silero_vad.onnx",
+                                  threshold = 0.50f,
+                                  minSilenceDuration = 1.10f,
+                                  minSpeechDuration = 0.35f,
+                                  windowSize = 512,
+                                  maxSpeechDuration = 25.0f
+                              ),
+                              sampleRate = 16000,
+                              numThreads = 1,
+                              provider = "cpu"
+                          )
+                      )
+
+                      speakerExtractor = SpeakerEmbeddingExtractor(
+                          assetManager = assets,
+                          config = SpeakerEmbeddingExtractorConfig(
+                              model = "3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",
+                              numThreads = 1,
+                              provider = "cpu"
+                          )
+                      )
+
+                      recognizer = OfflineRecognizer(
+                          assetManager = assets,
+                          config = OfflineRecognizerConfig(
+                              featConfig = FeatureConfig(sampleRate = 16000, featureDim = 80),
+                              modelConfig = OfflineModelConfig(
+                                  transducer = OfflineTransducerModelConfig(
+                                      encoder = "fastconformer-es/encoder.onnx",
+                                      decoder = "fastconformer-es/decoder.onnx",
+                                      joiner = "fastconformer-es/joiner.onnx"
+                                  ),
+                                  tokens = "fastconformer-es/tokens.txt",
+                                  numThreads = 2,
+                                  provider = "cpu",
+                                  modelType = "nemo_transducer"
+                              )
+                          )
+                      )
+
+                      audioTagging = AudioTagging(
+                          config = AudioTaggingConfig(
+                              model = AudioTaggingModelConfig(
+                                  ced = "ced-tiny/model.int8.onnx",
+                                  numThreads = 1,
+                                  provider = "cpu"
+                              ),
+                              labels = "ced-tiny/class_labels_indices.csv",
+                              topK = 3
+                          ),
+                          assetManager = assets
+                      )
+
+                      val sampleRate = 16000
+                      val minBuf = AudioRecord.getMinBufferSize(
+                          sampleRate,
+                          AudioFormat.CHANNEL_IN_MONO,
+                          AudioFormat.ENCODING_PCM_16BIT
+                      )
+                      recorder = AudioRecord(
+                          MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                          sampleRate,
+                          AudioFormat.CHANNEL_IN_MONO,
+                          AudioFormat.ENCODING_PCM_16BIT,
+                          maxOf(minBuf, 8192)
+                      )
+
+                      val readBuffer = ShortArray(512)
+                      val bufferSonidos = FloatArray(sampleRate * 2)
+                      var posSonidos = 0
+                      val ultimoSonidoTs = mutableMapOf<String, Long>()
+                      var ultimoSyncMs = 0L
+
+                      recorder.startRecording()
+                      ultimoEstado = "Escuchando todo (FastConformer ES listo)..."
+
+                      while (corriendo.get()) {
+                          val leidos = recorder.read(readBuffer, 0, readBuffer.size)
+                          if (leidos <= 0) continue
+
+                          val floatsCrudos = FloatArray(leidos) { i -> readBuffer[i] / 32768.0f }
+                          val floatsVoz = aplicarFiltroPasaAltos(floatsCrudos)
+
+                          vad.acceptWaveform(floatsVoz)
+                          captandoVozActiva = vad.isSpeechDetected()
+
+                          while (!vad.empty()) {
+                              val segmento = vad.front().samples
+                              vad.pop()
+
+                              val rms = calcularRms(segmento)
+                              if (rms < 0.007f) continue
+
+                              var hablante = "sin_huella"
+                              var similitud = 0.0f
+
+                              if (miVoz != null) {
+                                  val spkStream = speakerExtractor.createStream()
+                                  spkStream.acceptWaveform(segmento, sampleRate)
+                                  spkStream.inputFinished()
+                                  if (speakerExtractor.isReady(spkStream)) {
+                                      val emb = speakerExtractor.compute(spkStream)
+                                      similitud = similitudCoseno(miVoz, emb)
+                                      hablante = if (similitud >= umbralVoz) "yo" else "otro"
+                                  }
+                                  spkStream.release()
+                              }
+
+                              ultimoEstado = "Transcribiendo ($hablante)..."
+                              val asrStream = recognizer.createStream()
+                              asrStream.acceptWaveform(segmento, sampleRate)
+                              recognizer.decode(asrStream)
+                              val texto = recognizer.getResult(asrStream).text.trim()
+                              asrStream.release()
+
+                              if (esTranscripcionValida(texto)) {
+                                  val pct = (similitud * 100).toInt()
+                                  val interp = interpretarTurno(texto, hablante, pct, entornoActual)
+                                  ultimoEstado = "Ultimo turno ($hablante $pct%) registrado"
+
+                                  agregarEntradaViva(
+                                      hora = horaLocalCorta(),
+                                      hablante = hablante,
+                                      confianza = pct,
+                                      texto = texto,
+                                      interpretacion = interp
+                                  )
+
+                                  val json = JSONObject().apply {
+                                      put("tipo", "voz")
+                                      put("hablante", hablante)
+                                      put("confianza_hablante", similitud)
+                                      put("texto", texto)
+                                      put("sonidos", JSONArray())
+                                      put("creado_en", ahoraIso())
+                                  }
+                                  colaDb.encolar(json.toString())
+                              } else {
+                                  ultimoEstado = "Escuchando todo (FastConformer ES)..."
+                              }
+                          }
+
+                          for (sample in floatsCrudos) {
+                              if (posSonidos < bufferSonidos.size) {
+                                  bufferSonidos[posSonidos++] = sample
+                              }
+                          }
+                          if (posSonidos >= bufferSonidos.size) {
+                              val rmsSonido = calcularRms(bufferSonidos)
+                              if (rmsSonido >= 0.008f) {
+                                  val tagStream = audioTagging.createStream()
+                                  tagStream.acceptWaveform(bufferSonidos, sampleRate)
+                                  val eventos = audioTagging.compute(tagStream, topK = 3)
+                                  tagStream.release()
+
+                                  val ahora = System.currentTimeMillis()
+                                  val ignorar = setOf("Speech", "Silence", "Inside, small room", "White noise", "Static")
+                                  val detectados = mutableListOf<String>()
+                                  for (ev in eventos) {
+                                      if (ev.prob > 0.35f && ev.name !in ignorar) {
+                                          entornoActual = traducirEntorno(ev.name)
+                                          val prev = ultimoSonidoTs[ev.name] ?: 0L
+                                          if (ahora - prev > 12_000L) {
+                                              ultimoSonidoTs[ev.name] = ahora
+                                              detectados.add(ev.name)
+                                          }
+                                      }
+                                  }
+                                  if (detectados.isNotEmpty()) {
+                                      val json = JSONObject().apply {
+                                          put("tipo", "sonido")
+                                          put("hablante", "entorno")
+                                          put("sonidos", JSONArray(detectados))
+                                          put("creado_en", ahoraIso())
+                                      }
+                                      colaDb.encolar(json.toString())
+                                  }
+                              }
+                              posSonidos = 0
+                          }
+
+                          val ahoraSync = System.currentTimeMillis()
+                          if (ahoraSync - ultimoSyncMs > 4000L) {
+                              ultimoSyncMs = ahoraSync
+                              val urlActual = prefs.getString("supabase_url", "")?.trim()?.trimEnd('/') ?: ""
+                              val claveActual = prefs.getString("clave", "")?.trim() ?: ""
+                              if (urlActual.isEmpty() || claveActual.isEmpty()) {
+                                  ultimoEnvio = "Falta URL o Clave (en cola: ${colaDb.contar()})"
+                              } else {
+                                  sincronizarCola(colaDb, "$urlActual/functions/v1/ingestar-evento", claveActual)
+                              }
+                          }
+                      }
+                  } catch (e: Throwable) {
+                      ultimoEstado = "Error: ${e.message}"
+                  } finally {
+                      captandoVozActiva = false
+                      try { recorder?.stop() } catch (_: Exception) {}
+                      try { recorder?.release() } catch (_: Exception) {}
+                      try { vad?.release() } catch (_: Exception) {}
+                      try { speakerExtractor?.release() } catch (_: Exception) {}
+                      try { recognizer?.release() } catch (_: Exception) {}
+                      try { audioTagging?.release() } catch (_: Exception) {}
+                      corriendo.set(false)
+                  }
+              }
+
+              private fun sincronizarCola(db: ColaOfflineDb, endpoint: String, token: String) {
+                  val pendientes = db.obtenerLote(15)
+                  if (pendientes.isEmpty()) return
+                  for ((id, payload) in pendientes) {
+                      try {
+                          val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                              requestMethod = "POST"
+                              connectTimeout = 6000
+                              readTimeout = 6000
+                              doOutput = true
+                              setRequestProperty("Content-Type", "application/json")
+                              setRequestProperty("x-mi-token", token)
+                          }
+                          conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+                          val code = conn.responseCode
+                          conn.disconnect()
+                          if (code in 200..299) {
+                              db.eliminar(id)
+                              ultimoEnvio = "Enviado OK (HTTP $code) | Cola: ${db.contar()}"
+                          } else {
+                              ultimoEnvio = "Rechazado HTTP $code | Cola: ${db.contar()}"
+                              break
+                          }
+                      } catch (e: Exception) {
+                          ultimoEnvio = "Sin red (${e.javaClass.simpleName}) | Cola: ${db.contar()}"
+                          break
+                      }
+                  }
+              }
+
+              private fun cargarHuellaVocal(): FloatArray? {
+                  val f = File(filesDir, "mi_voz.vec")
+                  if (!f.exists()) return null
+                  return DataInputStream(f.inputStream()).use { dis ->
+                      val len = dis.readInt()
+                      FloatArray(len) { dis.readFloat() }
+                  }
+              }
+
+              private fun similitudCoseno(a: FloatArray, b: FloatArray): Float {
+                  if (a.size != b.size) return 0f
+                  var dot = 0f
+                  var na = 0f
+                  var nb = 0f
+                  for (i in a.indices) {
+                      dot += a[i] * b[i]
+                      na += a[i] * a[i]
+                      nb += b[i] * b[i]
+                  }
+                  val denom = sqrt(na) * sqrt(nb)
+                  return if (denom > 0f) dot / denom else 0f
+              }
+
+              private fun adquirirWakeLock() {
+                  val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                  wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OidoMemoria::AudioLock").apply {
+                      acquire()
+                  }
+              }
+
+              private fun detenerTodo() {
+                  corriendo.set(false)
+                  captandoVozActiva = false
+                  ultimoEstado = "Servicio detenido"
+                  wakeLock?.let { if (it.isHeld) it.release() }
+                  wakeLock = null
+              }
+
+              private fun crearCanalNotificacion() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val canal = NotificationChannel(
+                          CHANNEL_ID,
+                          "Oido Memoria Activo",
+                          NotificationManager.IMPORTANCE_LOW
+                      )
+                      getSystemService(NotificationManager::class.java).createNotificationChannel(canal)
+                  }
+              }
+
+              private fun construirNotificacion(texto: String): Notification {
+                  val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      Notification.Builder(this, CHANNEL_ID)
+                  } else {
+                      @Suppress("DEPRECATION")
+                      Notification.Builder(this)
+                  }
+                  return builder
+                      .setContentTitle("Oido Memoria")
+                      .setContentText(texto)
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setOngoing(true)
+                      .build()
+              }
+
+              override fun onDestroy() {
+                  detenerTodo()
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+          cat << 'EOF' > "$PKG/MainActivity.kt"
+          package com.k2fsa.sherpa.onnx
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.media.AudioFormat
+          import android.media.AudioRecord
+          import android.media.MediaRecorder
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.Gravity
+          import android.view.View
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import java.io.DataOutputStream
+          import java.io.File
+
+          class MainActivity : Activity() {
+
+              private lateinit var statusText: TextView
+              private lateinit var indicadorVivoText: TextView
+              private lateinit var entornoVivoText: TextView
+              private lateinit var feedScrollView: ScrollView
+              private lateinit var feedContainer: LinearLayout
+              private lateinit var configContainer: LinearLayout
+              private lateinit var btnToggleConfig: Button
+              private lateinit var btnAmpliarVentana: Button
+
+              private val handler = Handler(Looper.getMainLooper())
+              private var grabandoVoz = false
+              private var ultimaVersionRenderizada = -1L
+              private var configVisible = true
+              private var ventanaAmpliada = false
+
+              private val refrescoUi = object : Runnable {
+                  override fun run() {
+                      if (!grabandoVoz) {
+                          val tieneVoz = File(filesDir, "mi_voz.vec").exists()
+                          val vozInfo = if (tieneVoz) "Huella vocal: Lista" else "Huella vocal: Sin grabar"
+                          statusText.text = "$vozInfo · Motor: FastConformer ES (int8)\nEstado: ${OidoForegroundService.ultimoEstado}\nNube: ${OidoForegroundService.ultimoEnvio}"
+                      }
+
+                      if (OidoForegroundService.captandoVozActiva) {
+                          indicadorVivoText.text = "● CAPTURANDO FRASE EN CURSO..."
+                          indicadorVivoText.setTextColor(Color.parseColor("#38BDF8"))
+                      } else if (OidoForegroundService.corriendo.get()) {
+                          indicadorVivoText.text = "● ESCUCHANDO EN VIVO"
+                          indicadorVivoText.setTextColor(Color.parseColor("#10B981"))
+                      } else {
+                          indicadorVivoText.text = "○ SERVICIO DETENIDO"
+                          indicadorVivoText.setTextColor(Color.parseColor("#94A3B8"))
+                      }
+
+                      entornoVivoText.text = "Entorno: ${OidoForegroundService.entornoActual}"
+
+                      val vActual = OidoForegroundService.versionFeed
+                      if (vActual != ultimaVersionRenderizada) {
+                          ultimaVersionRenderizada = vActual
+                          renderizarHistorialVivo()
+                      }
+
+                      handler.postDelayed(this, 600L)
+                  }
+              }
+
+              private fun crearFondoRedondeado(colorHex: String, radioDp: Float, bordeHex: String? = null): GradientDrawable {
+                  val d = resources.displayMetrics.density
+                  return GradientDrawable().apply {
+                      setColor(Color.parseColor(colorHex))
+                      cornerRadius = radioDp * d
+                      if (bordeHex != null) {
+                          setStroke((1 * d).toInt(), Color.parseColor(bordeHex))
+                      }
+                  }
+              }
+
+              private fun dp(valor: Int): Int = (valor * resources.displayMetrics.density).toInt()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val prefs = getSharedPreferences("oido_prefs", Context.MODE_PRIVATE)
+                  configVisible = !OidoForegroundService.corriendo.get()
+                  ventanaAmpliada = !configVisible
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(Color.parseColor("#0B1120"))
+                      setPadding(dp(14), dp(18), dp(14), dp(14))
+                  }
+
+                  val headerRow = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(0, 0, 0, dp(8))
+                  }
+
+                  val titulo = TextView(this).apply {
+                      text = "Oido Memoria"
+                      textSize = 20f
+                      typeface = Typeface.DEFAULT_BOLD
+                      setTextColor(Color.parseColor("#F8FAFC"))
+                      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                  }
+
+                  btnToggleConfig = Button(this).apply {
+                      text = if (configVisible) "Ocultar ajustes" else "Mostrar ajustes"
+                      textSize = 11f
+                      setTextColor(Color.parseColor("#E2E8F0"))
+                      background = crearFondoRedondeado("#1E293B", 8f)
+                      setPadding(dp(10), dp(4), dp(10), dp(4))
+                      setOnClickListener {
+                          configVisible = !configVisible
+                          ventanaAmpliada = !configVisible
+                          configContainer.visibility = if (configVisible) View.VISIBLE else View.GONE
+                          text = if (configVisible) "Ocultar ajustes" else "Mostrar ajustes"
+                          btnAmpliarVentana.text = if (ventanaAmpliada) "Normal" else "Ampliar"
+                      }
+                  }
+
+                  headerRow.addView(titulo)
+                  headerRow.addView(btnToggleConfig)
+                  root.addView(headerRow)
+
+                  configContainer = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      visibility = if (configVisible) View.VISIBLE else View.GONE
+                      background = crearFondoRedondeado("#111827", 12f, "#1F2937")
+                      setPadding(dp(12), dp(10), dp(12), dp(10))
+                      layoutParams = LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT,
+                          LinearLayout.LayoutParams.WRAP_CONTENT
+                      ).apply { bottomMargin = dp(10) }
+                  }
+
+                  val inputUrl = EditText(this).apply {
+                      hint = "URL Supabase (https://xxxx.supabase.co)"
+                      setText(prefs.getString("supabase_url", ""))
+                      textSize = 13f
+                      setTextColor(Color.WHITE)
+                      setHintTextColor(Color.parseColor("#64748B"))
+                  }
+
+                  val inputClave = EditText(this).apply {
+                      hint = "Valor de tu secreto Clave"
+                      setText(prefs.getString("clave", ""))
+                      textSize = 13f
+                      setTextColor(Color.WHITE)
+                      setHintTextColor(Color.parseColor("#64748B"))
+                  }
+
+                  val filaBotones1 = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      setPadding(0, dp(4), 0, dp(4))
+                  }
+
+                  val btnGuardar = Button(this).apply {
+                      text = "1. Guardar"
+                      textSize = 12f
+                      setTextColor(Color.WHITE)
+                      background = crearFondoRedondeado("#2563EB", 8f)
+                      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                          rightMargin = dp(6)
+                      }
+                      setOnClickListener {
+                          prefs.edit()
+                              .putString("supabase_url", inputUrl.text.toString().trim())
+                              .putString("clave", inputClave.text.toString().trim())
+                              .apply()
+                          OidoForegroundService.ultimoEnvio = "Configuracion guardada"
+                      }
+                  }
+
+                  val btnGrabarVoz = Button(this).apply {
+                      text = "2. Mi voz (8s)"
+                      textSize = 12f
+                      setTextColor(Color.WHITE)
+                      background = crearFondoRedondeado("#4F46E5", 8f)
+                      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                      setOnClickListener {
+                          if (verificarPermisos()) grabarHuellaVocal()
+                      }
+                  }
+
+                  filaBotones1.addView(btnGuardar)
+                  filaBotones1.addView(btnGrabarVoz)
+
+                  val filaBotones2 = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      setPadding(0, dp(2), 0, 0)
+                  }
+
+                  val btnIniciar = Button(this).apply {
+                      text = "3. Iniciar escucha"
+                      textSize = 12f
+                      typeface = Typeface.DEFAULT_BOLD
+                      setTextColor(Color.WHITE)
+                      background = crearFondoRedondeado("#059669", 8f)
+                      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.4f).apply {
+                          rightMargin = dp(6)
+                      }
+                      setOnClickListener {
+                          if (verificarPermisos()) {
+                              val i = Intent(this@MainActivity, OidoForegroundService::class.java).apply {
+                                  action = OidoForegroundService.ACTION_START
+                              }
+                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                  startForegroundService(i)
+                              } else {
+                                  startService(i)
+                              }
+                          }
+                      }
+                  }
+
+                  val btnDetener = Button(this).apply {
+                      text = "Detener"
+                      textSize = 12f
+                      setTextColor(Color.WHITE)
+                      background = crearFondoRedondeado("#DC2626", 8f)
+                      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.8f)
+                      setOnClickListener {
+                          val i = Intent(this@MainActivity, OidoForegroundService::class.java).apply {
+                              action = OidoForegroundService.ACTION_STOP
+                          }
+                          startService(i)
+                      }
+                  }
+
+                  filaBotones2.addView(btnIniciar)
+                  filaBotones2.addView(btnDetener)
+
+                  configContainer.addView(inputUrl)
+                  configContainer.addView(inputClave)
+                  configContainer.addView(filaBotones1)
+                  configContainer.addView(filaBotones2)
+                  root.addView(configContainer)
+
+                  val ventanaViva = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      background = crearFondoRedondeado("#111827", 14f, "#334155")
+                      setPadding(dp(12), dp(10), dp(12), dp(10))
+                      layoutParams = LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT,
+                          0,
+                          1f
+                      )
+                  }
+
+                  val barraSuperiorVentana = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(0, 0, 0, dp(6))
+                  }
+
+                  val colTitulosVentana = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                  }
+
+                  indicadorVivoText = TextView(this).apply {
+                      text = "○ SERVICIO DETENIDO"
+                      textSize = 11f
+                      typeface = Typeface.DEFAULT_BOLD
+                      setTextColor(Color.parseColor("#94A3B8"))
+                  }
+
+                  entornoVivoText = TextView(this).apply {
+                      text = "Entorno: Interior / esperando audio"
+                      textSize = 12f
+                      setTextColor(Color.parseColor("#CBD5E1"))
+                  }
+
+                  colTitulosVentana.addView(indicadorVivoText)
+                  colTitulosVentana.addView(entornoVivoText)
+
+                  btnAmpliarVentana = Button(this).apply {
+                      text = if (ventanaAmpliada) "Normal" else "Ampliar"
+                      textSize = 11f
+                      setTextColor(Color.parseColor("#93C5FD"))
+                      background = crearFondoRedondeado("#1E293B", 8f)
+                      setPadding(dp(8), dp(4), dp(8), dp(4))
+                      layoutParams = LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.WRAP_CONTENT,
+                          LinearLayout.LayoutParams.WRAP_CONTENT
+                      ).apply { rightMargin = dp(6) }
+                      setOnClickListener {
+                          ventanaAmpliada = !ventanaAmpliada
+                          configVisible = !ventanaAmpliada
+                          configContainer.visibility = if (configVisible) View.VISIBLE else View.GONE
+                          btnToggleConfig.text = if (configVisible) "Ocultar ajustes" else "Mostrar ajustes"
+                          text = if (ventanaAmpliada) "Normal" else "Ampliar"
+                      }
+                  }
+
+                  val btnLimpiarVentana = Button(this).apply {
+                      text = "Limpiar"
+                      textSize = 11f
+                      setTextColor(Color.parseColor("#FCA5A5"))
+                      background = crearFondoRedondeado("#1E293B", 8f)
+                      setPadding(dp(8), dp(4), dp(8), dp(4))
+                      setOnClickListener {
+                          OidoForegroundService.limpiarHistorialVivo()
+                      }
+                  }
+
+                  barraSuperiorVentana.addView(colTitulosVentana)
+                  barraSuperiorVentana.addView(btnAmpliarVentana)
+                  barraSuperiorVentana.addView(btnLimpiarVentana)
+                  ventanaViva.addView(barraSuperiorVentana)
+
+                  val divisor = View(this).apply {
+                      setBackgroundColor(Color.parseColor("#1E293B"))
+                      layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)).apply {
+                          bottomMargin = dp(8)
+                      }
+                  }
+                  ventanaViva.addView(divisor)
+
+                  feedScrollView = ScrollView(this).apply {
+                      isFillViewport = true
+                      layoutParams = LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT,
+                          0,
+                          1f
+                      )
+                  }
+
+                  feedContainer = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(0, 0, 0, dp(12))
+                  }
+
+                  feedScrollView.addView(feedContainer)
+                  ventanaViva.addView(feedScrollView)
+                  root.addView(ventanaViva)
+
+                  statusText = TextView(this).apply {
+                      textSize = 11.5f
+                      setTextColor(Color.parseColor("#94A3B8"))
+                      setPadding(dp(4), dp(8), dp(4), 0)
+                  }
+                  root.addView(statusText)
+
+                  setContentView(root)
+                  verificarPermisos()
+                  handler.post(refrescoUi)
+              }
+
+              private fun renderizarHistorialVivo() {
+                  val entradas = OidoForegroundService.obtenerHistorialVivo()
+                  val estabaAbajo = !feedScrollView.canScrollVertically(1)
+
+                  feedContainer.removeAllViews()
+
+                  if (entradas.isEmpty()) {
+                      val vacio = TextView(this).apply {
+                          text = "Aquí aparecerán en tiempo real las frases completas (sin cortes) y su interpretación contextual en cuanto empieces a hablar..."
+                          textSize = 14f
+                          setTextColor(Color.parseColor("#64748B"))
+                          setPadding(dp(8), dp(16), dp(8), dp(16))
+                      }
+                      feedContainer.addView(vacio)
+                      return
+                  }
+
+                  for (item in entradas) {
+                      val tarjeta = LinearLayout(this).apply {
+                          orientation = LinearLayout.VERTICAL
+                          background = crearFondoRedondeado("#1E293B", 10f, "#334155")
+                          setPadding(dp(11), dp(9), dp(11), dp(9))
+                          layoutParams = LinearLayout.LayoutParams(
+                              LinearLayout.LayoutParams.MATCH_PARENT,
+                              LinearLayout.LayoutParams.WRAP_CONTENT
+                          ).apply { bottomMargin = dp(8) }
+                      }
+
+                      val metaRow = LinearLayout(this).apply {
+                          orientation = LinearLayout.HORIZONTAL
+                          gravity = Gravity.CENTER_VERTICAL
+                          setPadding(0, 0, 0, dp(5))
+                      }
+
+                      val (etiquetaHablante, bgBadge, fgBadge) = when (item.hablante) {
+                          "yo" -> Triple("TÚ · ${item.confianza}%", "#064E3B", "#34D399")
+                          "otro" -> Triple("INTERLOCUTOR · ${item.confianza}%", "#451A03", "#FBBF24")
+                          else -> Triple("VOZ DETECTADA", "#1E3A8A", "#93C5FD")
+                      }
+
+                      val badge = TextView(this).apply {
+                          text = etiquetaHablante
+                          textSize = 10.5f
+                          typeface = Typeface.DEFAULT_BOLD
+                          setTextColor(Color.parseColor(fgBadge))
+                          background = crearFondoRedondeado(bgBadge, 6f)
+                          setPadding(dp(7), dp(2), dp(7), dp(2))
+                      }
+
+                      val horaView = TextView(this).apply {
+                          text = item.hora
+                          textSize = 11f
+                          setTextColor(Color.parseColor("#94A3B8"))
+                          gravity = Gravity.END
+                          layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                      }
+
+                      metaRow.addView(badge)
+                      metaRow.addView(horaView)
+                      tarjeta.addView(metaRow)
+
+                      val textoLiteral = TextView(this).apply {
+                          text = item.texto
+                          textSize = 16f
+                          setTextColor(Color.parseColor("#F8FAFC"))
+                          setLineSpacing(dp(3).toFloat(), 1.12f)
+                          setTextIsSelectable(true)
+                          setPadding(0, 0, 0, dp(7))
+                      }
+                      tarjeta.addView(textoLiteral)
+
+                      val cajaInterpretacion = TextView(this).apply {
+                          text = "Interpretación: ${item.interpretacion}"
+                          textSize = 12.5f
+                          setTextColor(Color.parseColor("#BAE6FD"))
+                          background = crearFondoRedondeado("#0F172A", 7f)
+                          setPadding(dp(8), dp(5), dp(8), dp(5))
+                      }
+                      tarjeta.addView(cajaInterpretacion)
+
+                      feedContainer.addView(tarjeta)
+                  }
+
+                  if (estabaAbajo || entradas.size <= 2) {
+                      feedScrollView.post {
+                          feedScrollView.fullScroll(View.FOCUS_DOWN)
+                      }
+                  }
+              }
+
+              override fun onDestroy() {
+                  handler.removeCallbacks(refrescoUi)
+                  super.onDestroy()
+              }
+
+              private fun verificarPermisos(): Boolean {
+                  val faltantes = mutableListOf<String>()
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      faltantes.add(Manifest.permission.RECORD_AUDIO)
+                  }
+                  if (Build.VERSION.SDK_INT >= 33 &&
+                      checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED
+                  ) {
+                      faltantes.add("android.permission.POST_NOTIFICATIONS")
+                  }
+                  if (faltantes.isNotEmpty()) {
+                      requestPermissions(faltantes.toTypedArray(), 100)
+                      return false
+                  }
+                  return true
+              }
+
+              private fun grabarHuellaVocal() {
+                  grabandoVoz = true
+                  statusText.text = "Habla normal durante 8 segundos..."
+                  Thread {
+                      val sampleRate = 16000
+                      val totalSamples = sampleRate * 8
+                      val recorder = AudioRecord(
+                          MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                          sampleRate,
+                          AudioFormat.CHANNEL_IN_MONO,
+                          AudioFormat.ENCODING_PCM_16BIT,
+                          totalSamples * 2
+                      )
+                      val shorts = ShortArray(totalSamples)
+                      recorder.startRecording()
+                      var leidosTotal = 0
+                      while (leidosTotal < totalSamples) {
+                          val r = recorder.read(shorts, leidosTotal, totalSamples - leidosTotal)
+                          if (r > 0) leidosTotal += r
+                      }
+                      recorder.stop()
+                      recorder.release()
+
+                      val floats = FloatArray(totalSamples) { i -> shorts[i] / 32768.0f }
+                      val extractor = SpeakerEmbeddingExtractor(
+                          assetManager = assets,
+                          config = SpeakerEmbeddingExtractorConfig(
+                              model = "3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",
+                              numThreads = 1,
+                              provider = "cpu"
+                          )
+                      )
+                      val stream = extractor.createStream()
+                      stream.acceptWaveform(floats, sampleRate)
+                      stream.inputFinished()
+                      val emb = extractor.compute(stream)
+                      stream.release()
+                      extractor.release()
+
+                      DataOutputStream(File(filesDir, "mi_voz.vec").outputStream()).use { dos ->
+                          dos.writeInt(emb.size)
+                          for (v in emb) dos.writeFloat(v)
+                      }
+                      runOnUiThread {
+                          grabandoVoz = false
+                      }
+                  }.start()
+              }
+          }
+          EOF
+
+      - name: Compilar APK Debug
+        working-directory: sherpa-onnx/android/SherpaOnnxVadAsr
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Publicar APK descargable
+        uses: actions/upload-artifact@v4
+        with:
+          name: OidoMemoria-HONOR-X6a
+          path: sherpa-onnx/android/SherpaOnnxVadAsr/app/build/outputs/apk/debug/app-debug.apk
