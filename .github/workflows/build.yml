@@ -192,6 +192,7 @@ jobs:
           import java.util.Locale
           import java.util.TimeZone
           import java.util.concurrent.atomic.AtomicBoolean
+          import kotlin.math.abs
           import kotlin.math.sqrt
 
           data class EntradaEnVivo(
@@ -209,11 +210,16 @@ jobs:
                   const val ACTION_START = "START_OIDO"
                   const val ACTION_STOP = "STOP_OIDO"
                   const val CHANNEL_ID = "oido_memoria_canal"
+                  const val GANANCIA_MIN = 1.0f
+                  const val GANANCIA_MAX = 9.5f
+
                   val corriendo = AtomicBoolean(false)
                   @Volatile var ultimoEstado: String = "Servicio detenido"
                   @Volatile var ultimoEnvio: String = "Sin envios aun"
                   @Volatile var captandoVozActiva: Boolean = false
                   @Volatile var entornoActual: String = "Interior / esperando audio"
+                  @Volatile var gananciaActiva: Float = 1.0f
+                  @Volatile var nivelRuidoEtiqueta: String = "Bajo"
                   @Volatile var versionFeed: Long = 0L
 
                   private val lockHistorial = Any()
@@ -267,6 +273,9 @@ jobs:
               private var prevHpOutput = 0f
               private val alphaHighPass = 0.9409f
 
+              private var pisoRuido = 0.0035f
+              private var gananciaActual = 1.0f
+
               override fun onBind(intent: Intent?): IBinder? = null
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -313,6 +322,79 @@ jobs:
                   var suma = 0.0
                   for (v in muestras) suma += v * v
                   return sqrt(suma / muestras.size).toFloat()
+              }
+
+              private fun calcularPico(muestras: FloatArray): Float {
+                  var pico = 0f
+                  for (v in muestras) {
+                      val a = abs(v)
+                      if (a > pico) pico = a
+                  }
+                  return pico
+              }
+
+              private fun actualizarAgcYProcesar(muestras: FloatArray, vadActiva: Boolean): FloatArray {
+                  val rmsBloque = calcularRms(muestras)
+                  val picoBloque = calcularPico(muestras)
+
+                  // 1. Ataque rapido (32-64 ms) ante gritos o habla muy cercana
+                  if (picoBloque * gananciaActual > 0.78f || rmsBloque * gananciaActual > 0.14f) {
+                      val gPico = if (picoBloque > 0.0001f) 0.72f / picoBloque else GANANCIA_MAX
+                      val gRms = if (rmsBloque > 0.0001f) 0.09f / rmsBloque else GANANCIA_MAX
+                      val objetivoRapido = minOf(gPico, gRms).coerceIn(GANANCIA_MIN, GANANCIA_MAX)
+                      if (objetivoRapido < gananciaActual) {
+                          gananciaActual = gananciaActual * 0.25f + objetivoRapido * 0.75f
+                      }
+                  } else {
+                      // 2. Actualizacion continua del piso de ruido cuando nadie habla
+                      if (!vadActiva) {
+                          val alphaPiso = if (rmsBloque <= pisoRuido) 0.08f else 0.05f
+                          pisoRuido = (pisoRuido * (1.0f - alphaPiso) + rmsBloque * alphaPiso)
+                              .coerceIn(0.0008f, 0.025f)
+                      }
+
+                      // 3. Subida gradual (hasta 9.5x) para voces lejanas o espera lista (4.5x) en silencio
+                      val limitePorRuido = (0.024f / pisoRuido).coerceIn(GANANCIA_MIN, GANANCIA_MAX)
+                      if (vadActiva || rmsBloque > pisoRuido * 1.45f) {
+                          val refRms = maxOf(rmsBloque, pisoRuido * 1.5f)
+                          val gananciaDeseada = (0.075f / refRms).coerceIn(GANANCIA_MIN, GANANCIA_MAX)
+                          val objetivoLento = minOf(gananciaDeseada, limitePorRuido)
+                          if (objetivoLento > gananciaActual) {
+                              gananciaActual = (gananciaActual + (objetivoLento - gananciaActual) * 0.06f)
+                                  .coerceIn(GANANCIA_MIN, GANANCIA_MAX)
+                          } else if (objetivoLento < gananciaActual) {
+                              gananciaActual = (gananciaActual + (objetivoLento - gananciaActual) * 0.15f)
+                                  .coerceIn(GANANCIA_MIN, GANANCIA_MAX)
+                          }
+                      } else {
+                          val standby = minOf(4.5f, limitePorRuido)
+                          gananciaActual = (gananciaActual + (standby - gananciaActual) * 0.04f)
+                              .coerceIn(GANANCIA_MIN, GANANCIA_MAX)
+                      }
+                  }
+
+                  gananciaActiva = gananciaActual
+                  nivelRuidoEtiqueta = when {
+                      pisoRuido < 0.003f -> "Bajo"
+                      pisoRuido < 0.009f -> "Medio"
+                      else -> "Alto"
+                  }
+
+                  // 4. Limitador suave muestra a muestra (0 ms) contra saturacion
+                  val salida = FloatArray(muestras.size)
+                  val g = gananciaActual
+                  for (i in muestras.indices) {
+                      val amp = muestras[i] * g
+                      val absAmp = abs(amp)
+                      salida[i] = if (absAmp <= 0.85f) {
+                          amp
+                      } else {
+                          val exceso = absAmp - 0.85f
+                          val comprimido = 0.85f + 0.14f * (exceso / (1.0f + exceso))
+                          if (amp >= 0f) comprimido else -comprimido
+                      }
+                  }
+                  return salida
               }
 
               private fun esTranscripcionValida(texto: String): Boolean {
@@ -387,6 +469,10 @@ jobs:
                   val umbralVoz = prefs.getFloat("umbral_voz", 0.48f)
                   val miVoz = cargarHuellaVocal()
                   val colaDb = ColaOfflineDb(this)
+
+                  pisoRuido = 0.0035f
+                  gananciaActual = 1.0f
+                  gananciaActiva = 1.0f
 
                   var vad: Vad? = null
                   var speakerExtractor: SpeakerEmbeddingExtractor? = null
@@ -473,14 +559,15 @@ jobs:
                       var ultimoSyncMs = 0L
 
                       recorder.startRecording()
-                      ultimoEstado = "Escuchando todo (FastConformer ES listo)..."
+                      ultimoEstado = "Escuchando todo (AGC 9.5x activo)..."
 
                       while (corriendo.get()) {
                           val leidos = recorder.read(readBuffer, 0, readBuffer.size)
                           if (leidos <= 0) continue
 
                           val floatsCrudos = FloatArray(leidos) { i -> readBuffer[i] / 32768.0f }
-                          val floatsVoz = aplicarFiltroPasaAltos(floatsCrudos)
+                          val floatsFiltrados = aplicarFiltroPasaAltos(floatsCrudos)
+                          val floatsVoz = actualizarAgcYProcesar(floatsFiltrados, captandoVozActiva)
 
                           vad.acceptWaveform(floatsVoz)
                           captandoVozActiva = vad.isSpeechDetected()
@@ -489,8 +576,9 @@ jobs:
                               val segmento = vad.front().samples
                               vad.pop()
 
-                              val rms = calcularRms(segmento)
-                              if (rms < 0.007f) continue
+                              val rmsPostAgc = calcularRms(segmento)
+                              val umbralAdaptativo = (pisoRuido * gananciaActual * 1.30f).coerceAtLeast(0.0065f)
+                              if (rmsPostAgc < umbralAdaptativo) continue
 
                               var hablante = "sin_huella"
                               var similitud = 0.0f
@@ -537,7 +625,7 @@ jobs:
                                   }
                                   colaDb.encolar(json.toString())
                               } else {
-                                  ultimoEstado = "Escuchando todo (FastConformer ES)..."
+                                  ultimoEstado = "Escuchando todo (AGC 9.5x)..."
                               }
                           }
 
@@ -596,6 +684,7 @@ jobs:
                       ultimoEstado = "Error: ${e.message}"
                   } finally {
                       captandoVozActiva = false
+                      gananciaActiva = 1.0f
                       try { recorder?.stop() } catch (_: Exception) {}
                       try { recorder?.release() } catch (_: Exception) {}
                       try { vad?.release() } catch (_: Exception) {}
@@ -669,6 +758,7 @@ jobs:
               private fun detenerTodo() {
                   corriendo.set(false)
                   captandoVozActiva = false
+                  gananciaActiva = 1.0f
                   ultimoEstado = "Servicio detenido"
                   wakeLock?.let { if (it.isHeld) it.release() }
                   wakeLock = null
@@ -734,6 +824,7 @@ jobs:
           import android.widget.TextView
           import java.io.DataOutputStream
           import java.io.File
+          import java.util.Locale
 
           class MainActivity : Activity() {
 
@@ -757,7 +848,8 @@ jobs:
                       if (!grabandoVoz) {
                           val tieneVoz = File(filesDir, "mi_voz.vec").exists()
                           val vozInfo = if (tieneVoz) "Huella vocal: Lista" else "Huella vocal: Sin grabar"
-                          statusText.text = "$vozInfo · Motor: FastConformer ES (int8)\nEstado: ${OidoForegroundService.ultimoEstado}\nNube: ${OidoForegroundService.ultimoEnvio}"
+                          val ganStr = String.format(Locale.US, "%.1fx", OidoForegroundService.gananciaActiva)
+                          statusText.text = "$vozInfo · AGC: $ganStr (Ruido: ${OidoForegroundService.nivelRuidoEtiqueta})\nEstado: ${OidoForegroundService.ultimoEstado}\nNube: ${OidoForegroundService.ultimoEnvio}"
                       }
 
                       if (OidoForegroundService.captandoVozActiva) {
