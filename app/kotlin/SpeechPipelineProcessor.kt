@@ -76,7 +76,6 @@ class SpeechPipelineProcessor(
         val cfg0 = captureEngine.config
         val sr = cfg0.sampleRate
         val frameMs = maxOf(1, cfg0.frameSamples * 1000 / sr)
-        val maxSegFrames = maxOf(10, cfg0.maxSegmentSec * 1000 / frameMs)
         val preRoll = ArrayDeque<FloatArray>()
         val activos = ArrayList<FloatArray>()
         var enHabla = false
@@ -94,6 +93,7 @@ class SpeechPipelineProcessor(
                 if (tagBuf.size != tam) { tagBuf = FloatArray(tam); tagPos = 0 }
             }
             val maxPreFrames = maxOf(0, cfg.preRollMs / frameMs)
+            val maxSegFrames = maxOf(10, cfg.maxSegmentSec * 1000 / frameMs)
 
             val frame: AudioFrame? = try {
                 captureEngine.frameQueue.poll(100, TimeUnit.MILLISECONDS)
@@ -126,8 +126,22 @@ class SpeechPipelineProcessor(
                 }
                 activos.add(voz)
                 if (activos.size >= maxSegFrames) {
-                    cerrarSegmento(activos, segInicioMs, frameMs, cfg)
-                    activos.clear(); enHabla = false
+                    // Tope de duracion: en vez de cortar en seco, corta en la pausa mas silenciosa
+                    // de los ultimos 3 s y conserva el resto como inicio del turno siguiente.
+                    val ventana = minOf(activos.size - 1, maxOf(1, 3000 / frameMs))
+                    var mejorIdx = activos.size - 1
+                    var mejorRms = Float.MAX_VALUE
+                    for (k in (activos.size - ventana) until activos.size) {
+                        val r = calcularRms(activos[k])
+                        if (r < mejorRms) { mejorRms = r; mejorIdx = k }
+                    }
+                    val corte = mejorIdx + 1
+                    val parte = ArrayList<FloatArray>(activos.subList(0, corte))
+                    val resto = ArrayList<FloatArray>(activos.subList(corte, activos.size))
+                    cerrarSegmento(parte, segInicioMs, frameMs, cfg)
+                    activos.clear()
+                    activos.addAll(resto)
+                    segInicioMs += corte.toLong() * frameMs
                 }
             } else {
                 if (enHabla) {
@@ -193,6 +207,16 @@ class SpeechPipelineProcessor(
             mj.put("rms_db", fin(m.rmsDb)); mj.put("peak", fin(m.peakNormalized))
             mj.put("chars_sec", fin(m.speechRateCharsPerSec)); mj.put("dur_s", fin(durSec))
             mj.put("rtf", fin(rtf)); mj.put("agc", cfg.useAgc); mj.put("persona", match.persona)
+            mj.put("decode_ms", decodeMs)
+            mj.put("seg_max_s", cfg.maxSegmentSec)
+            mj.put("split", cfg.splitSpeakers)
+            mj.put("modelo", "fastconformer-es-1424")
+            try {
+                val perdida = captureEngine.getCaptureLossPercentage().toDouble()
+                val descartada = captureEngine.getDroppedAudioPercentage().toDouble()
+                mj.put("perdida_pct", if (perdida.isNaN() || perdida.isInfinite()) 0.0 else perdida)
+                mj.put("cola_desc_pct", if (descartada.isNaN() || descartada.isInfinite()) 0.0 else descartada)
+            } catch (_: Throwable) {}
 
             listener.onEvento(EventoColaLocal(
                 uuid = UUID.randomUUID().toString(), tipo = "voz", hablante = match.hablante,
