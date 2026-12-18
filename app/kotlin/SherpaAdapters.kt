@@ -35,11 +35,13 @@ class SherpaVadEngine(private val vad: Vad) : VadEngine {
 
 class SherpaAsrEngine(private val recognizer: OfflineRecognizer) : AsrEngine {
     override fun transcribe(samplesFloat: FloatArray, sampleRate: Int): String {
-        // 300 ms de silencio en ambos bordes: sin ellos el modelo omite palabras
-        // al inicio y al final del turno (verificado con audio real del telefono).
-        val pad = sampleRate * 3 / 10
-        val conPad = FloatArray(samplesFloat.size + 2 * pad)
-        samplesFloat.copyInto(conPad, pad)
+        // Silencio en los bordes: sin el, el modelo omite palabras al inicio y al final del turno.
+        // Probado con audio real del telefono: 600 ms al inicio recupera mas palabras que 300 ms
+        // (27 de 37 palabras iniciales correctas contra 24 de 37, y 14 de 37 sin margen).
+        val padInicio = sampleRate * 6 / 10
+        val padFin = sampleRate * 3 / 10
+        val conPad = FloatArray(padInicio + samplesFloat.size + padFin)
+        samplesFloat.copyInto(conPad, padInicio)
         val stream = recognizer.createStream()
         try {
             stream.acceptWaveform(conPad, sampleRate)
