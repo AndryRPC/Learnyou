@@ -13,10 +13,12 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.RejectedExecutionHandler
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.log10
 import kotlin.math.sqrt
@@ -42,16 +44,25 @@ class SpeechPipelineProcessor(
     private var vadActivaPrevia = false
 
     @Volatile private var lastEnvironmentTag: String = "Interior / esperando audio"
+    @Volatile private var lastEnvironmentTsMs = 0L
     @Volatile var lastAsrRtf: Float = 0f
         private set
     @Volatile private var asrOcupado = false
+    @Volatile private var hablaEnVentanaTag = false
     private var lastSpeaker = SpeakerMatch("sin_huella", 0f, 0)
     private var lastSpeakerTsMs = 0L
 
+    // Telemetria de la deteccion de sonidos: cuantas ventanas se analizaron y por que se descartaron.
+    private val tagVentanas = AtomicInteger(0)
+    private val tagDescRms = AtomicInteger(0)
+    private val tagDescCola = AtomicInteger(0)
+    private val tagDescAsr = AtomicInteger(0)
+    private val tagConVoz = AtomicInteger(0)
+
     private val ejecutorTags = ThreadPoolExecutor(
-        1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue<Runnable>(1),
+        1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue<Runnable>(2),
         ThreadFactory { r -> val t = Thread(r, "Learnyou-Tags"); t.priority = Thread.MIN_PRIORITY; t },
-        ThreadPoolExecutor.DiscardPolicy()
+        RejectedExecutionHandler { _, _ -> tagDescCola.incrementAndGet() }
     )
     private val ultimoSonidoTs = HashMap<String, Long>()
 
@@ -106,14 +117,23 @@ class SpeechPipelineProcessor(
 
             val hablaAhora = vadEngine.isSpeech(voz)
             vadActivaPrevia = hablaAhora
+            if (hablaAhora) hablaEnVentanaTag = true
             listener.onVozActiva(hablaAhora)
 
             for (v in crudos) { if (tagPos < tagBuf.size) tagBuf[tagPos++] = v }
             if (tagPos >= tagBuf.size) {
-                if (lastAsrRtf < 0.80f && calcularRms(tagBuf) >= 0.008f) {
-                    val copia = tagBuf.copyOf()
-                    ejecutorTags.execute { clasificarSonidos(copia, sr) }
-                }
+                // Antes se exigia lastAsrRtf < 0.80, lo que bloqueaba los sonidos el 65 % del tiempo
+                // (el RTF medio del telefono es 0.74). El clasificador es liviano y corre en su propio
+                // hilo de baja prioridad; solo se frena si la transcripcion esta muy atrasada.
+                if (lastAsrRtf < 1.5f) {
+                    if (calcularRms(tagBuf) >= 0.004f) {
+                        val copia = tagBuf.copyOf()
+                        val conVoz = hablaEnVentanaTag
+                        tagVentanas.incrementAndGet()
+                        ejecutorTags.execute { clasificarSonidos(copia, sr, conVoz) }
+                    } else tagDescRms.incrementAndGet()
+                } else tagDescAsr.incrementAndGet()
+                hablaEnVentanaTag = false
                 tagPos = 0
             }
 
@@ -176,6 +196,9 @@ class SpeechPipelineProcessor(
         }
     }
 
+    private fun entornoVigente(): String =
+        if (System.currentTimeMillis() - lastEnvironmentTsMs > 60_000L) "Interior / sin evento reciente" else lastEnvironmentTag
+
     private fun procesarSegmento(samples: FloatArray, startMs: Long, cfg: PipelineConfig) {
         val sr = cfg.sampleRate
         val piezas = if (cfg.splitSpeakers) dividirPorHablante(samples, cfg) else listOf(PiezaAudio(0, samples))
@@ -221,7 +244,7 @@ class SpeechPipelineProcessor(
             listener.onEvento(EventoColaLocal(
                 uuid = UUID.randomUUID().toString(), tipo = "voz", hablante = match.hablante,
                 confianzaHablante = match.similitud, persona = match.persona, texto = texto,
-                sonidos = emptyList(), entorno = lastEnvironmentTag, metricasJson = mj.toString(),
+                sonidos = emptyList(), entorno = entornoVigente(), metricasJson = mj.toString(),
                 creadoEnIso = isoDesdeMs(inicioMs)
             ))
             val pct = (match.similitud * 100).toInt().coerceAtLeast(0)
@@ -290,12 +313,16 @@ class SpeechPipelineProcessor(
         return mejor
     }
 
-    private fun clasificarSonidos(audio: FloatArray, sr: Int) {
-        if (asrOcupado) return
-        val detectados = try { envTagEngine.classifyAmbient(audio, sr) } catch (_: Throwable) { return }
+    private fun clasificarSonidos(audio: FloatArray, sr: Int, conVoz: Boolean) {
+        val bruto = try { envTagEngine.classifyAmbient(audio, sr) } catch (_: Throwable) { return }
+        // Si hubo voz en la ventana, el modelo suele confundir voces suaves con animales u otros sonidos:
+        // solo se aceptan etiquetas con alta confianza.
+        if (conVoz) tagConVoz.incrementAndGet()
+        val detectados = if (conVoz) bruto.filter { it.prob >= 0.60f } else bruto
         if (detectados.isEmpty()) return
         val entorno = traducirEntorno(detectados[0].nombre)
         lastEnvironmentTag = entorno
+        lastEnvironmentTsMs = System.currentTimeMillis()
         listener.onEntorno(entorno)
         val cooldown = captureEngine.config.tagCooldownMs
         val ahora = System.currentTimeMillis()
@@ -309,6 +336,11 @@ class SpeechPipelineProcessor(
         for (d in nuevos) probs.put(d.nombre, fin(d.prob))
         val metricas = JSONObject()
         metricas.put("probs", probs)
+        metricas.put("ventanas", tagVentanas.get())
+        metricas.put("desc_rms", tagDescRms.get())
+        metricas.put("desc_cola", tagDescCola.get())
+        metricas.put("desc_asr", tagDescAsr.get())
+        metricas.put("con_voz", conVoz)
         MetricasGlobales.eventosSonido.incrementAndGet()
         listener.onEvento(EventoColaLocal(
             uuid = UUID.randomUUID().toString(), tipo = "sonido", hablante = "entorno", confianzaHablante = 0f,
