@@ -19,6 +19,13 @@
         </activity>
         <activity android:name=".AjustesActivity" android:exported="false" />
         <activity android:name=".MetricasActivity" android:exported="false" />
+        <activity android:name=".AgenteActivity" android:exported="false" android:windowSoftInputMode="adjustResize" />
+        <activity-alias android:name=".AgenteLauncher" android:targetActivity=".AgenteActivity" android:label="Agente" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
         <service android:name=".OidoForegroundService" android:enabled="true" android:exported="false" android:foregroundServiceType="microphone" />
     </application>
 </manifest>
