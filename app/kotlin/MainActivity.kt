@@ -6,7 +6,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioFormat
@@ -26,6 +28,29 @@ import android.widget.TextView
 import java.io.DataOutputStream
 import java.io.File
 import java.util.Locale
+
+/** Logo: cinco barras de onda, igual que el icono de la app. */
+class LogoOndas(ctx: Context) : View(ctx) {
+    private val pincel = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND }
+    private val xs = floatArrayOf(0.2f, 0.35f, 0.5f, 0.65f, 0.8f)
+    private val alturas = floatArrayOf(0.22f, 0.46f, 0.66f, 0.46f, 0.22f)
+    private val colores = intArrayOf(
+        Color.parseColor("#A78BFA"), Color.parseColor("#22D3EE"), Color.parseColor("#67E8F9"),
+        Color.parseColor("#22D3EE"), Color.parseColor("#A78BFA")
+    )
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        pincel.strokeWidth = w * 0.09f
+        for (i in 0 until 5) {
+            pincel.color = colores[i]
+            val x = w * xs[i]
+            val mitad = h * alturas[i] / 2f
+            canvas.drawLine(x, h / 2f - mitad, x, h / 2f + mitad, pincel)
+        }
+    }
+}
 
 class MainActivity : Activity() {
 
@@ -100,13 +125,24 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.parseColor("#0B1120"))
             setPadding(dp(14), dp(18), dp(14), dp(14))
         }
+
+        // Encabezado con logo
         val headerRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, 0, 0, dp(8))
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, 0, 0, dp(10))
         }
-        val titulo = TextView(this).apply {
-            text = "Oido Memoria"; textSize = 20f; typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#F8FAFC"))
+        val logo = LogoOndas(this).apply {
+            background = fondo("#0B1220", 12f, "#1E293B")
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply { rightMargin = dp(10) }
+        }
+        val titulos = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            addView(TextView(context).apply {
+                text = "Oido Memoria"; textSize = 21f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.parseColor("#F8FAFC"))
+            })
+            addView(TextView(context).apply {
+                text = "Escucha · Memoria · Agente"; textSize = 12f; setTextColor(Color.parseColor("#22D3EE"))
+            })
         }
         btnToggleConfig = Button(this).apply {
             text = if (configVisible) "Ocultar ajustes" else "Mostrar ajustes"
@@ -120,8 +156,15 @@ class MainActivity : Activity() {
                 btnAmpliarVentana.text = if (ventanaAmpliada) "Normal" else "Ampliar"
             }
         }
-        headerRow.addView(titulo); headerRow.addView(btnToggleConfig)
+        headerRow.addView(logo); headerRow.addView(titulos); headerRow.addView(btnToggleConfig)
         root.addView(headerRow)
+
+        // Accesos principales, siempre visibles
+        val navRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 0, 0, dp(10)) }
+        navRow.addView(boton("🤖  Agente", "#0891B2", 1.5f, true) { startActivity(Intent(this@MainActivity, AgenteActivity::class.java)) }.apply { textSize = 14f; setPadding(dp(8), dp(10), dp(8), dp(10)) })
+        navRow.addView(boton("Métricas", "#7C3AED", 1f, true) { startActivity(Intent(this@MainActivity, MetricasActivity::class.java)) }.apply { textSize = 13f; setPadding(dp(8), dp(10), dp(8), dp(10)) })
+        navRow.addView(boton("Ajustes", "#0F766E", 1f, false) { startActivity(Intent(this@MainActivity, AjustesActivity::class.java)) }.apply { textSize = 13f; setPadding(dp(8), dp(10), dp(8), dp(10)) })
+        root.addView(navRow)
 
         configContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -157,12 +200,8 @@ class MainActivity : Activity() {
             startService(Intent(this@MainActivity, OidoForegroundService::class.java).apply { action = OidoForegroundService.ACTION_STOP })
         })
 
-        val fila3 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(6), 0, 0) }
-        fila3.addView(boton("Ajustes", "#0F766E", 1f, true) { startActivity(Intent(this@MainActivity, AjustesActivity::class.java)) })
-        fila3.addView(boton("Metricas", "#7C3AED", 1f, false) { startActivity(Intent(this@MainActivity, MetricasActivity::class.java)) })
-
         configContainer.addView(inputUrl); configContainer.addView(inputClave)
-        configContainer.addView(fila1); configContainer.addView(fila2); configContainer.addView(fila3)
+        configContainer.addView(fila1); configContainer.addView(fila2)
         root.addView(configContainer)
 
         val ventanaViva = LinearLayout(this).apply {
@@ -217,7 +256,9 @@ class MainActivity : Activity() {
         root.addView(ventanaViva)
 
         statusText = TextView(this).apply {
-            textSize = 11.5f; setTextColor(Color.parseColor("#94A3B8")); setPadding(dp(4), dp(8), dp(4), 0)
+            textSize = 11.5f; setTextColor(Color.parseColor("#94A3B8"))
+            background = fondo("#111827", 10f, "#1F2937"); setPadding(dp(10), dp(8), dp(10), dp(8))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
         }
         root.addView(statusText)
         setContentView(root)
@@ -237,11 +278,20 @@ class MainActivity : Activity() {
             return
         }
         for (item in entradas) {
+            val colorAcento = when (item.hablante) { "yo" -> "#34D399"; "otro" -> "#FBBF24"; else -> "#93C5FD" }
             val tarjeta = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
+                orientation = LinearLayout.HORIZONTAL
                 background = fondo("#1E293B", 10f, "#334155")
-                setPadding(dp(11), dp(9), dp(11), dp(9))
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) }
+            }
+            tarjeta.addView(View(this).apply {
+                background = fondo(colorAcento, 2f)
+                layoutParams = LinearLayout.LayoutParams(dp(4), LinearLayout.LayoutParams.MATCH_PARENT).apply { topMargin = dp(8); bottomMargin = dp(8); leftMargin = dp(8) }
+            })
+            val cuerpo = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(10), dp(9), dp(11), dp(9))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
             val metaRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, 0, 0, dp(5)) }
             val sufijo = if (item.persona > 0) " P${item.persona}" else ""
@@ -258,15 +308,16 @@ class MainActivity : Activity() {
                 text = item.hora; textSize = 11f; setTextColor(Color.parseColor("#94A3B8")); gravity = Gravity.END
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             })
-            tarjeta.addView(metaRow)
-            tarjeta.addView(TextView(this).apply {
+            cuerpo.addView(metaRow)
+            cuerpo.addView(TextView(this).apply {
                 text = item.texto; textSize = 16f; setTextColor(Color.parseColor("#F8FAFC"))
                 setLineSpacing(dp(3).toFloat(), 1.12f); setTextIsSelectable(true); setPadding(0, 0, 0, dp(7))
             })
-            tarjeta.addView(TextView(this).apply {
+            cuerpo.addView(TextView(this).apply {
                 text = "Interpretación: ${item.interpretacion}"; textSize = 12.5f; setTextColor(Color.parseColor("#BAE6FD"))
                 background = fondo("#0F172A", 7f); setPadding(dp(8), dp(5), dp(8), dp(5))
             })
+            tarjeta.addView(cuerpo)
             feedContainer.addView(tarjeta)
         }
         if (estabaAbajo || entradas.size <= 2) feedScrollView.post { feedScrollView.fullScroll(View.FOCUS_DOWN) }
