@@ -119,8 +119,8 @@ class AgenteActivity : Activity() {
         root.addView(scroll)
 
         val chips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(8), 0, dp(4)) }
-        chips.addView(boton("Mi día", "#1E293B", 1f, true) { enviarTexto("Resume lo que pasó hoy en mi día: temas, personas y sonidos importantes.") })
-        chips.addView(boton("Última hora", "#1E293B", 1f, true) { enviarTexto("¿De qué se habló en la última hora?") })
+        chips.addView(boton("Mi día", "#1E293B", 1f, true) { enviarTexto("Resume lo que pasó hoy en mi día: temas, personas, emociones y cosas importantes.") })
+        chips.addView(boton("Ahora", "#1E293B", 1f, true) { enviarTexto("¿Qué estás escuchando ahora mismo y cómo se siente el ambiente?") })
         chips.addView(boton("Sonidos", "#1E293B", 1f, false) { enviarTexto("¿Qué sonidos no verbales se detectaron hoy y cuándo?") })
         root.addView(chips)
 
@@ -133,12 +133,12 @@ class AgenteActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         filaEntrada.addView(entrada)
-        filaEntrada.addView(botonChico("🎧", "#7C3AED") { escuchar() })
+        filaEntrada.addView(botonChico("🎧", "#7C3AED") { escuchar(null) })
         filaEntrada.addView(botonChico("Enviar", "#0EA5E9") { enviarTexto(entrada.text.toString().trim()) })
         root.addView(filaEntrada)
 
         setContentView(root)
-        burbuja("Soy tu agente. Pregúntame por lo que escuchaste hoy, o pulsa 🎧 y escucho 15 segundos como lo haría una persona: voces, sonidos, música, o alguien cantando o silbando. Si escribes algo antes de pulsar 🎧, lo uso como pregunta.", false)
+        burbuja("Soy tu agente. Pregúntame por lo que escuchaste hoy (incluye emociones estimadas desde el texto), o por lo que pasa ahora mismo: en ese caso escucho 15 segundos como lo haría una persona. También puedes pulsar 🎧 tú mismo; si escribes algo antes, lo uso como pregunta.", false)
     }
 
     private fun limpiar(t: String): String =
@@ -220,6 +220,10 @@ class AgenteActivity : Activity() {
         val resp = if (ok) j.optString("respuesta", "").ifBlank { "(sin respuesta)" }
         else "No pude responder: " + j.optString("error", "error desconocido")
         b.text = limpiar(resp)
+        if (ok && j.optString("accion") == "escuchar") {
+            escuchar(j.optString("pregunta", pregunta))
+            return
+        }
         if (ok) {
             historial.put(JSONObject().put("role", "user").put("content", pregunta))
             historial.put(JSONObject().put("role", "assistant").put("content", resp.take(1200)))
@@ -230,18 +234,18 @@ class AgenteActivity : Activity() {
         }
     }
 
-    private fun escuchar() {
+    private fun escuchar(forzada: String?) {
         if (ocupado) return
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 101)
-            burbuja("Concede el permiso del micrófono y vuelve a pulsar 🎧.", false)
+            burbuja("Concede el permiso del micrófono y vuelve a intentarlo.", false)
             return
         }
         if (!listo()) return
-        val pregunta = entrada.text.toString().trim()
-        entrada.setText("")
+        val pregunta = forzada ?: entrada.text.toString().trim()
+        if (forzada == null) entrada.setText("")
         ocupado = true
-        if (pregunta.isNotEmpty()) burbuja(pregunta, true)
+        if (forzada == null && pregunta.isNotEmpty()) burbuja(pregunta, true)
         val b = burbuja("🎧 Escuchando 15 s… habla, canta, silba o deja que suene lo que quieras analizar.", false)
         Thread {
             val sr = 16000
