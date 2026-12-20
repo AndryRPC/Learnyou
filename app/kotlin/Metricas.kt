@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -169,6 +170,7 @@ class MetricasActivity : Activity() {
             Toast.makeText(this, "Metricas copiadas", Toast.LENGTH_SHORT).show()
         })
         fila.addView(boton("Reiniciar", "#B45309") { MetricasGlobales.reiniciar(); contenido.text = MetricasGlobales.resumenTexto() })
+        fila.addView(boton("Laboratorio", "#7C3AED") { startActivity(Intent(this, LaboratorioActivity::class.java)) })
         fila.addView(boton("Volver", "#475569") { finish() })
         raiz.addView(fila)
         setContentView(raiz)

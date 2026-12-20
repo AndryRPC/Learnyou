@@ -7,6 +7,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <application
+        android:name=".LabApp"
         android:allowBackup="true"
         android:label="Oido Memoria"
         android:supportsRtl="true"
@@ -19,6 +20,7 @@
         </activity>
         <activity android:name=".AjustesActivity" android:exported="false" />
         <activity android:name=".MetricasActivity" android:exported="false" />
+        <activity android:name=".LaboratorioActivity" android:exported="false" />
         <activity android:name=".AgenteActivity" android:exported="false" android:windowSoftInputMode="adjustResize" />
         <service android:name=".OidoForegroundService" android:enabled="true" android:exported="false" android:foregroundServiceType="microphone" />
     </application>
