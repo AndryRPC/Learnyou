@@ -11,7 +11,6 @@ import android.net.NetworkCapabilities
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.util.Base64
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -20,10 +19,11 @@ import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
-/** Hilo de fondo que, mientras el proceso vive, sube cada 2 minutos las muestras del laboratorio. */
+/** Hilo de fondo que, mientras el proceso vive, sube cada 2 minutos las muestras del laboratorio (si está activado). */
 class LabApp : Application() {
     override fun onCreate() {
         super.onCreate()
@@ -54,6 +54,19 @@ object LaboratorioSync {
     fun soloWifi(c: Context): Boolean = prefs(c).getBoolean("lab_wifi", true)
     private fun carpeta(c: Context) = File(c.getExternalFilesDir(null) ?: c.filesDir, "diagnostico_audio")
     private fun registro(c: Context) = File(c.filesDir, "lab_subidos.txt")
+
+    /** Enciende o apaga el laboratorio. Al apagarlo se deja de guardar y subir audio; el diagnóstico se apaga solo si lo encendió el laboratorio. */
+    fun poner(c: Context, encendido: Boolean) {
+        val p = prefs(c)
+        val e = p.edit().putBoolean("lab_activo", encendido)
+        if (encendido) {
+            if (!p.getBoolean("diagnostico", false)) { e.putBoolean("diagnostico", true); e.putBoolean("lab_activo_diag", true) }
+        } else if (p.getBoolean("lab_activo_diag", false)) {
+            e.putBoolean("diagnostico", false); e.putBoolean("lab_activo_diag", false)
+        }
+        e.apply()
+        estado = if (encendido) "Muestreo activado" else "Muestreo apagado"
+    }
 
     private fun subidos(c: Context): MutableSet<String> {
         val f = registro(c)
@@ -100,17 +113,35 @@ object LaboratorioSync {
         return "Audios guardados en el teléfono: $wavs\nSubidos al laboratorio: ${hechos.size}\nPendientes de subir: $pend\nEstado: $estado"
     }
 
-    private fun enviar(url: String, clave: String, cuerpo: String): Int {
-        return try {
-            val con = URL(url).openConnection() as HttpURLConnection
-            con.requestMethod = "POST"; con.connectTimeout = 15000; con.readTimeout = 60000; con.doOutput = true
-            con.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-            con.setRequestProperty("x-mi-token", clave)
-            con.outputStream.use { it.write(cuerpo.toByteArray(Charsets.UTF_8)) }
-            val codigo = con.responseCode
-            (if (codigo in 200..299) con.inputStream else con.errorStream)?.close()
-            codigo
-        } catch (_: Exception) { -1 }
+    /** Sube un WAV en binario (sin base64) con hasta 3 intentos. Devuelve "" si salió bien o el motivo exacto del fallo. */
+    private fun enviarWav(url: String, clave: String, f: Fila, wav: ByteArray): String {
+        var ultimo = ""
+        for (intento in 1..3) {
+            try {
+                val con = URL(url).openConnection() as HttpURLConnection
+                con.requestMethod = "POST"; con.connectTimeout = 20000; con.readTimeout = 60000; con.doOutput = true
+                con.setFixedLengthStreamingMode(wav.size)
+                con.setRequestProperty("Content-Type", "audio/wav")
+                con.setRequestProperty("Connection", "close")
+                con.setRequestProperty("x-mi-token", clave)
+                con.setRequestProperty("x-archivo", f.nombre)
+                con.setRequestProperty("x-hablante", f.hablante)
+                con.setRequestProperty("x-dur", f.dur.toString())
+                con.setRequestProperty("x-decode", f.decodeMs.toString())
+                con.setRequestProperty("x-rtf", f.rtf.toString())
+                con.setRequestProperty("x-texto", URLEncoder.encode(f.texto.take(1200), "UTF-8"))
+                con.outputStream.use { it.write(wav) }
+                val codigo = con.responseCode
+                (if (codigo in 200..299) con.inputStream else con.errorStream)?.close()
+                if (codigo in 200..299) return ""
+                ultimo = "HTTP $codigo"
+                if (codigo in 400..499) return ultimo
+            } catch (e: Exception) {
+                ultimo = "${e.javaClass.simpleName}: ${e.message}"
+            }
+            try { Thread.sleep(1500L * intento) } catch (_: InterruptedException) {}
+        }
+        return ultimo
     }
 
     fun subirPendientes(c: Context, forzar: Boolean): String {
@@ -122,29 +153,25 @@ object LaboratorioSync {
             val clave = (p.getString("clave", "") ?: "").trim()
             if (base.isEmpty() || clave.isEmpty()) { estado = "Falta URL o Clave"; return estado }
             if (!hayInternet(c)) { estado = "Sin internet"; return estado }
-            if (soloWifi(c) && !enWifi(c)) { estado = "Esperando Wi-Fi"; return estado }
+            if (soloWifi(c) && !enWifi(c)) { estado = "Esperando Wi-Fi (activo solo Wi-Fi)"; return estado }
             val dir = carpeta(c)
             val hechos = subidos(c)
             var enviados = 0
             var fallo = ""
             for (f in leerFilas(c).asReversed()) {
                 if (enviados >= 8 || fallo.isNotEmpty()) break
+                if (!forzar && !activo(c)) break
                 if (f.nombre in hechos || !elegible(f.nombre, f.dur, f.texto)) continue
                 val wav = File(dir, f.nombre)
                 if (!wav.exists()) continue
-                val cuerpo = JSONObject()
-                    .put("archivo", f.nombre)
-                    .put("audio_b64", Base64.encodeToString(wav.readBytes(), Base64.NO_WRAP))
-                    .put("hablante", f.hablante).put("dur_s", f.dur.toDouble()).put("texto_local", f.texto)
-                    .put("decode_ms", f.decodeMs).put("rtf", f.rtf.toDouble())
-                val codigo = enviar("$base/functions/v1/lab-subir", clave, cuerpo.toString())
-                if (codigo in 200..299) {
+                val r = enviarWav("$base/functions/v1/lab-subir", clave, f, wav.readBytes())
+                if (r.isEmpty()) {
                     registro(c).appendText(f.nombre + "\n")
                     hechos.add(f.nombre)
                     enviados++
-                } else fallo = "HTTP $codigo"
+                } else fallo = r
             }
-            estado = if (fallo.isNotEmpty()) "Error al subir ($fallo)" else "Subidos $enviados en la última pasada"
+            estado = if (fallo.isNotEmpty()) "Error al subir: $fallo" else "Subidos $enviados en la última pasada"
             return estado
         } catch (e: Exception) {
             estado = "Error: ${e.message}"
@@ -178,7 +205,9 @@ class LaboratorioActivity : Activity() {
     }
 
     private fun etiquetas() {
-        btnMuestreo.text = if (LaboratorioSync.activo(this)) "Muestreo: ACTIVADO" else "Muestreo: DESACTIVADO"
+        val on = LaboratorioSync.activo(this)
+        btnMuestreo.text = if (on) "Muestreo: ACTIVADO (toca para apagar)" else "Muestreo: APAGADO (toca para activar)"
+        btnMuestreo.background = fondo(if (on) "#059669" else "#7C3AED", 8f)
         btnWifi.text = if (LaboratorioSync.soloWifi(this)) "Solo Wi-Fi: SÍ" else "Solo Wi-Fi: NO"
     }
 
@@ -199,7 +228,7 @@ class LaboratorioActivity : Activity() {
         raiz.addView(TextView(this).apply { text = "Laboratorio"; textSize = 22f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.parseColor("#F8FAFC")) })
         raiz.addView(TextView(this).apply { text = "Tu modelo local frente a modelos online"; textSize = 12f; setTextColor(Color.parseColor("#22D3EE")); setPadding(0, 0, 0, dp(8)) })
         raiz.addView(TextView(this).apply {
-            text = "Con el muestreo activo, parte del audio de tus turnos (1 de cada 4 y los dudosos) se sube con Wi-Fi para transcribirlo en la nube y comparar. El audio se borra del servidor al terminar la comparación. Incluye voces de otras personas: avísales o desactívalo."
+            text = "Con el muestreo activo, parte del audio de tus turnos (1 de cada 4 y los dudosos) se sube con Wi-Fi para transcribirlo en la nube y comparar. El audio se borra del servidor al terminar la comparación. Incluye voces de otras personas: avísales o apágalo."
             textSize = 11.5f; setTextColor(Color.parseColor("#94A3B8"))
             background = fondo("#111827", 10f, "#1F2937"); setPadding(dp(10), dp(8), dp(10), dp(8))
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) }
@@ -207,11 +236,10 @@ class LaboratorioActivity : Activity() {
         val fila1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         btnMuestreo = boton("", "#7C3AED", true) {
             val nuevo = !LaboratorioSync.activo(this)
-            val e = prefsRef.edit().putBoolean("lab_activo", nuevo)
-            if (nuevo) e.putBoolean("diagnostico", true)
-            e.apply()
+            LaboratorioSync.poner(this, nuevo)
             etiquetas()
-            if (nuevo) estadoTxt.text = "Muestreo activado. Reinicia la escucha (Detener e Iniciar) para que empiece a guardar el audio de cada turno."
+            estadoTxt.text = if (nuevo) "Muestreo activado. Reinicia la escucha (Detener e Iniciar) para que empiece a guardar el audio de cada turno."
+            else "Muestreo apagado: ya no se sube audio. Reinicia la escucha para dejar de guardar el audio local."
         }
         btnWifi = boton("", "#0F766E", false) {
             prefsRef.edit().putBoolean("lab_wifi", !LaboratorioSync.soloWifi(this)).apply()
