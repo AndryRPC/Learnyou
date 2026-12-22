@@ -8,7 +8,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <application
-        android:name=".VivoApp"
+        android:name=".RefuerzoApp"
         android:allowBackup="true"
         android:label="Oido Memoria"
         android:supportsRtl="true"
