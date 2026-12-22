@@ -49,6 +49,7 @@ class AudioCaptureEngine(@Volatile var config: PipelineConfig) {
                     totalSamplesRead.addAndGet(n.toLong()); totalFramesRead.incrementAndGet()
                     val copia = if (n == readBuffer.size) readBuffer.clone() else readBuffer.copyOf(n)
                     if (!frameQueue.offer(AudioFrame(copia, System.currentTimeMillis()))) droppedFrames.incrementAndGet()
+                    SonidoAmbiente.recibir(copia)
                 } else if (n < 0) { onError("Error de lectura en AudioRecord: codigo $n"); break }
             }
         } catch (se: SecurityException) {
