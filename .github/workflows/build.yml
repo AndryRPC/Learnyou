@@ -62,7 +62,7 @@ jobs:
           ASSETS="sherpa-onnx/android/SherpaOnnxVadAsr/app/src/main/assets"
           rm -rf "$ASSETS"/*
           mkdir -p "$ASSETS/fastconformer-es" "$ASSETS/ced-tiny" fastconformer_tmp
-          curl -fL -o "$ASSETS/silero_vad.onnx" https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx
+          curl -fL -o "$ASSETS/silero_vad.onnx" https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad_v5.onnx
           curl -fL -o "$ASSETS/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx" https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx
           curl -fL -o fastconformer_tmp/model.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-fast-conformer-transducer-es-1424.tar.bz2
           tar -xjf fastconformer_tmp/model.tar.bz2 -C fastconformer_tmp
@@ -73,12 +73,14 @@ jobs:
             cp "$MODEL_DIR/$P.onnx" "$ASSETS/fastconformer-es/$P.onnx"
           done
           rm -rf fastconformer_tmp
-          curl -fL -o "$ASSETS/ced-tiny/model.int8.onnx" https://huggingface.co/k2-fsa/sherpa-onnx-ced-tiny-audio-tagging-2024-04-19/resolve/main/model.int8.onnx
-          curl -fL -o "$ASSETS/ced-tiny/class_labels_indices.csv" https://huggingface.co/k2-fsa/sherpa-onnx-ced-tiny-audio-tagging-2024-04-19/resolve/main/class_labels_indices.csv
+          curl -fL -o "$ASSETS/ced-tiny/model.int8.onnx" https://huggingface.co/k2-fsa/sherpa-onnx-ced-small-audio-tagging-2024-04-19/resolve/main/model.int8.onnx
+          curl -fL -o "$ASSETS/ced-tiny/class_labels_indices.csv" https://huggingface.co/k2-fsa/sherpa-onnx-ced-small-audio-tagging-2024-04-19/resolve/main/class_labels_indices.csv
+          test -s "$ASSETS/silero_vad.onnx"
+          test -s "$ASSETS/ced-tiny/model.int8.onnx"
           test -s "$ASSETS/fastconformer-es/encoder.onnx"
           test -s "$ASSETS/fastconformer-es/decoder.onnx"
           test -s "$ASSETS/fastconformer-es/joiner.onnx"
-          ls -lh "$ASSETS/fastconformer-es"
+          ls -lh "$ASSETS/fastconformer-es" "$ASSETS/ced-tiny" "$ASSETS/silero_vad.onnx"
 
       - name: Instalar codigo de Oido Memoria (carpeta app/ del repositorio)
         run: |
@@ -144,9 +146,13 @@ jobs:
           Compilacion automatica desde \`main\` (\`${SHORT_SHA}\`) — ${BUILD_DATE}
 
           - **Archivo:** \`OidoMemoria-HONOR-X6a.apk\` (${SIZE_MB} MB, descarga directa sin \`.zip\`)
-          - **Modelo ASR:** FastConformer ES 1424 **FP32** (sin perdida de calidad)
+          - **Modelos incluidos:**
+            - ASR: FastConformer ES 1424 **FP32** (sin perdida de calidad)
+            - VAD: **Silero VAD v5** (filtra mucho mejor musica/canto que v4)
+            - Sonidos/entorno: **CED-Small int8** (+5.1 mAP AS-20K frente a CED-Tiny)
+            - Hablantes: 3DSpeaker **CAM++** (VoxCeleb)
           - **Optimizaciones aplicadas (0% perdida de calidad):**
-            - \`.onnx\` sin comprimir dentro del APK (\`noCompress 'onnx'\`) para evitar descompresion zlib de ~513 MB en RAM/CPU en cada inicio
+            - \`.onnx\` sin comprimir dentro del APK (\`noCompress 'onnx'\`) para evitar descompresion zlib en RAM/CPU en cada inicio
             - Build **Release** (\`debuggable=false\`, sin R8/minify) con optimizaciones ART activas
             - \`asr_hilos\` por defecto en **4** (nucleos rapidos Cortex-A53 2.2 GHz del Helio G36)
           EOF
