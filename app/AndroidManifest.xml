@@ -9,7 +9,9 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <application
         android:name=".RefuerzoApp"
-        android:allowBackup="true"
+        android:allowBackup="false"
+        android:icon="@mipmap/learnyou_icon"
+        android:roundIcon="@mipmap/learnyou_icon"
         android:label="Oido Memoria"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.NoActionBar">

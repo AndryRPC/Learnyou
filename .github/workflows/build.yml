@@ -3,7 +3,13 @@ name: Compilar APK Oido Memoria
 on:
   push:
     branches: [ main ]
+  pull_request:
+    branches: [ main ]
   workflow_dispatch:
+
+env:
+  SHERPA_TAG: v2.0.4
+  SHERPA_VERSION: 2.0.4
 
 jobs:
   build-apk:
@@ -20,17 +26,30 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Clonar plantilla oficial Sherpa-ONNX
+      - name: Configurar firma fija (si existe DEBUG_KEYSTORE_B64)
+        env:
+          DEBUG_KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_B64 }}
         run: |
-          git clone --depth 1 https://github.com/k2-fsa/sherpa-onnx.git sherpa-onnx
+          if [ -n "$DEBUG_KEYSTORE_B64" ]; then
+            mkdir -p "$HOME/.android"
+            echo "$DEBUG_KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
+            test -s "$HOME/.android/debug.keystore"
+            echo "Firma fija configurada desde GitHub Secrets."
+          else
+            echo "::warning::DEBUG_KEYSTORE_B64 no configurado; se usara una firma debug efimera."
+          fi
+
+      - name: Clonar plantilla oficial Sherpa-ONNX (${{ env.SHERPA_TAG }})
+        run: |
+          git clone --depth 1 --branch "$SHERPA_TAG" https://github.com/k2-fsa/sherpa-onnx.git sherpa-onnx
           DEST="sherpa-onnx/android/SherpaOnnxVadAsr/app/src/main/java/com/k2fsa/sherpa/onnx"
           mkdir -p "$DEST"
           rm -f "$DEST"/*.kt
           cp sherpa-onnx/sherpa-onnx/kotlin-api/*.kt "$DEST"/
 
-      - name: Descargar librerias nativas arm64-v8a
+      - name: Descargar librerias nativas arm64-v8a (${{ env.SHERPA_VERSION }})
         run: |
-          AAR_URL=$(curl -fsSL "https://api.github.com/repos/k2-fsa/sherpa-onnx/releases?per_page=30" | grep -oE 'https://[^"]+sherpa-onnx-v?[0-9.]+\.aar' | head -n 1)
+          AAR_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/${SHERPA_TAG}/sherpa-onnx-${SHERPA_VERSION}.aar"
           curl -fL -o sherpa-onnx.aar "$AAR_URL"
           unzip -q sherpa-onnx.aar "jni/arm64-v8a/*" -d aar_tmp
           mkdir -p sherpa-onnx/android/SherpaOnnxVadAsr/app/src/main/jniLibs/arm64-v8a
@@ -63,9 +82,12 @@ jobs:
         run: |
           APP="sherpa-onnx/android/SherpaOnnxVadAsr/app/src/main"
           PKG="$APP/java/com/k2fsa/sherpa/onnx"
-          mkdir -p "$PKG"
+          mkdir -p "$PKG" "$APP/res"
           cp app_repo/app/AndroidManifest.xml "$APP/AndroidManifest.xml"
           cp app_repo/app/kotlin/*.kt "$PKG/"
+          if [ -d app_repo/app/res ]; then
+            cp -R app_repo/app/res/* "$APP/res/"
+          fi
           ls -l "$PKG"
 
       - name: Compilar APK Debug

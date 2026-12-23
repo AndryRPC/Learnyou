@@ -12,8 +12,8 @@ data class PipelineConfig(
     val agcObjetivo: Float = 0.075f,
     val compuertaMin: Float = 0.0065f,
     val durMinSegSec: Float = 0.40f,
-    val minSpeakerEmbeddingMs: Int = 1300,
-    val splitSpeakers: Boolean = true,
+    val minSpeakerEmbeddingMs: Int = 2000,
+    val splitSpeakers: Boolean = false,
     val speakerSplitWindowMs: Int = 1400,
     val speakerChangeThreshold: Float = 0.40f,
     val umbralVoz: Float = 0.48f,
@@ -22,7 +22,7 @@ data class PipelineConfig(
     val tagProbGenerica: Float = 0.45f,
     val tagCooldownMs: Long = 15000L,
     val tagVentanaSeg: Int = 2,
-    val maxSegmentSec: Int = 28
+    val maxSegmentSec: Int = 15
 )
 
 class AudioFrame(val samples: ShortArray, val timestampMs: Long)

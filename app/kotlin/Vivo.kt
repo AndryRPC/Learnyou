@@ -1,7 +1,6 @@
 package com.k2fsa.sherpa.onnx
 
 import android.app.Activity
-import android.app.Application
 import android.app.Dialog
 import android.content.Context
 import android.content.Intent
@@ -9,7 +8,6 @@ import android.graphics.Color
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
-import android.os.Bundle
 import android.view.Gravity
 import android.view.ViewGroup
 import android.webkit.PermissionRequest
@@ -26,32 +24,6 @@ import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.sqrt
-
-class VivoApp : Application() {
-    override fun onCreate() {
-        super.onCreate()
-        val ctx = applicationContext
-        SonidoAmbiente.ctx = ctx
-        Thread {
-            while (true) {
-                try {
-                    Thread.sleep(120_000L)
-                    LaboratorioSync.subirPendientes(ctx, false)
-                    SonidoAmbiente.subir(ctx)
-                } catch (_: Throwable) {}
-            }
-        }.apply { isDaemon = true }.start()
-        registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
-            override fun onActivityResumed(a: Activity) { if (a is AgenteActivity) Vivo.ponerBoton(a) }
-            override fun onActivityCreated(a: Activity, b: Bundle?) {}
-            override fun onActivityStarted(a: Activity) {}
-            override fun onActivityPaused(a: Activity) {}
-            override fun onActivityStopped(a: Activity) {}
-            override fun onActivitySaveInstanceState(a: Activity, b: Bundle) {}
-            override fun onActivityDestroyed(a: Activity) {}
-        })
-    }
-}
 
 /** Guarda clips de 10 s de sonido sin voz (solo con el Laboratorio activado) para analizarlos online. */
 object SonidoAmbiente {

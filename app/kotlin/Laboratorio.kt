@@ -1,7 +1,6 @@
 package com.k2fsa.sherpa.onnx
 
 import android.app.Activity
-import android.app.Application
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
@@ -22,22 +21,6 @@ import java.net.URL
 import java.net.URLEncoder
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
-
-/** Hilo de fondo que, mientras el proceso vive, sube cada 2 minutos las muestras del laboratorio (si está activado). */
-class LabApp : Application() {
-    override fun onCreate() {
-        super.onCreate()
-        val ctx = applicationContext
-        Thread {
-            while (true) {
-                try {
-                    Thread.sleep(120_000L)
-                    LaboratorioSync.subirPendientes(ctx, false)
-                } catch (_: Throwable) {}
-            }
-        }.apply { isDaemon = true; name = "lab-sync" }.start()
-    }
-}
 
 /**
  * Toma los turnos que el modo diagnóstico ya guarda (WAV + CSV) y sube una muestra al servidor,
