@@ -38,7 +38,6 @@ class RefuerzoApp : Application() {
         }.apply { isDaemon = true }.start()
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityResumed(a: Activity) {
-                if (a is AgenteActivity) Vivo.ponerBoton(a)
                 if (a is MainActivity) Refuerzo.ponerBoton(a)
             }
             override fun onActivityCreated(a: Activity, b: Bundle?) {}
