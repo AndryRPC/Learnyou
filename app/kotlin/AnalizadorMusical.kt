@@ -230,7 +230,7 @@ object AnalizadorMusical {
                     val s0 = cmnd[bestTau - 1]
                     val s1 = cmnd[bestTau]
                     val s2 = cmnd[bestTau + 1]
-                    val denom = 2.0 * (2.0 * s1 - s2 - s0)
+                    val denom = 2.0 * (s0 - 2.0 * s1 + s2)
                     val delta = if (abs(denom) > 1e-9) ((s0 - s2) / denom).coerceIn(-0.5, 0.5) else 0.0
                     val f0 = sr.toDouble() / (bestTau + delta)
                     if (f0 in 65.0..1100.0) {
@@ -367,9 +367,9 @@ object AnalizadorMusical {
     }
 
     private fun detectarBpm(x: FloatArray, sr: Int): Int {
-        val hop = (sr * 0.02).toInt().coerceAtLeast(1) // 20 ms
+        val hop = (sr * 0.01).toInt().coerceAtLeast(1) // 10 ms (100 fps) para resolucion fina
         val nFrames = x.size / hop
-        if (nFrames < 100) return 0
+        if (nFrames < 200) return 0
         val energy = DoubleArray(nFrames)
         for (i in 0 until nFrames) {
             var e = 0.0
@@ -405,6 +405,20 @@ object AnalizadorMusical {
             if (r > bestVal) { bestVal = r; bestLag = lag }
         }
         if (bestLag <= 0 || bestVal < 0.22) return 0
+        // Evitar error de octava (medio tempo, p. ej. 70 en lugar de 140 BPM) tolerando +/-1 cuadro por cuantizacion del hop
+        val halfCentro = bestLag / 2.0
+        var mejorHalfLag = -1
+        var mejorHalfVal = 0.0
+        for (cand in intArrayOf(halfCentro.toInt(), (halfCentro + 0.5).toInt(), (halfCentro + 1.0).toInt())) {
+            if (cand < lagMin || cand > lagMax || cand == bestLag) continue
+            var sumH = 0.0
+            for (i in 0 until nFrames - cand) sumH += flux[i] * flux[i + cand]
+            val rH = sumH / denom
+            if (rH > mejorHalfVal) { mejorHalfVal = rH; mejorHalfLag = cand }
+        }
+        if (mejorHalfLag > 0 && mejorHalfVal >= bestVal * 0.75) {
+            return (fps * 60.0 / mejorHalfLag).roundToInt().coerceIn(60, 180)
+        }
         return (fps * 60.0 / bestLag).roundToInt().coerceIn(60, 180)
     }
 
