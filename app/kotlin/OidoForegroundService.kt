@@ -77,7 +77,7 @@ class OidoForegroundService : Service() {
             return START_NOT_STICKY
         }
         if (corriendo.compareAndSet(false, true)) {
-            ultimoEstado = "Cargando FastConformer ES (int8)..."
+            ultimoEstado = "Cargando FastConformer ES..."
             crearCanalNotificacion()
             startForeground(101, construirNotificacion("Escuchando contexto completo..."))
             adquirirWakeLock()

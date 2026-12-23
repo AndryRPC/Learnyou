@@ -111,7 +111,7 @@ class SpeechPipelineProcessor(
 
         while (isRunning.get() && !Thread.currentThread().isInterrupted) {
             val cfg = captureEngine.config
-            if (cfg !== cfgAplicada) {
+            if (cfg != cfgAplicada) {
                 try { speakerEngine.actualizar(cfg); envTagEngine.actualizar(cfg) } catch (_: Throwable) {}
                 cfgAplicada = cfg
                 val tam = sr * maxOf(1, cfg.tagVentanaSeg)

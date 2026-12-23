@@ -14,6 +14,8 @@ env:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Descargar codigo de la app (este repositorio)
         uses: actions/checkout@v4
@@ -55,7 +57,7 @@ jobs:
           mkdir -p sherpa-onnx/android/SherpaOnnxVadAsr/app/src/main/jniLibs/arm64-v8a
           cp aar_tmp/jni/arm64-v8a/*.so sherpa-onnx/android/SherpaOnnxVadAsr/app/src/main/jniLibs/arm64-v8a/
 
-      - name: Descargar modelos FastConformer ES int8 y auxiliares
+      - name: Descargar modelos FastConformer ES (FP32) y auxiliares
         run: |
           ASSETS="sherpa-onnx/android/SherpaOnnxVadAsr/app/src/main/assets"
           rm -rf "$ASSETS"/*
@@ -68,7 +70,7 @@ jobs:
           test -n "$MODEL_DIR"
           cp "$MODEL_DIR/tokens.txt" "$ASSETS/fastconformer-es/tokens.txt"
           for P in encoder decoder joiner; do
-            if [ -f "$MODEL_DIR/$P.int8.onnx" ]; then cp "$MODEL_DIR/$P.int8.onnx" "$ASSETS/fastconformer-es/$P.onnx"; else cp "$MODEL_DIR/$P.onnx" "$ASSETS/fastconformer-es/$P.onnx"; fi
+            cp "$MODEL_DIR/$P.onnx" "$ASSETS/fastconformer-es/$P.onnx"
           done
           rm -rf fastconformer_tmp
           curl -fL -o "$ASSETS/ced-tiny/model.int8.onnx" https://huggingface.co/k2-fsa/sherpa-onnx-ced-tiny-audio-tagging-2024-04-19/resolve/main/model.int8.onnx
@@ -90,14 +92,80 @@ jobs:
           fi
           ls -l "$PKG"
 
-      - name: Compilar APK Debug
+      - name: Optimizar empaquetado Gradle (noCompress onnx y Release firmado con debug keystore)
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("sherpa-onnx/android/SherpaOnnxVadAsr/app/build.gradle")
+          text = p.read_text(encoding="utf-8")
+
+          target_rel = "minifyEnabled false\n"
+          if target_rel not in text:
+              raise SystemExit("No se encontro 'minifyEnabled false' en app/build.gradle")
+          text = text.replace(
+              target_rel,
+              "minifyEnabled false\n            signingConfig signingConfigs.debug\n",
+              1,
+          )
+
+          target_android = "compileOptions {\n"
+          if target_android not in text:
+              raise SystemExit("No se encontro 'compileOptions {' en app/build.gradle")
+          text = text.replace(
+              target_android,
+              "androidResources {\n        noCompress 'onnx'\n    }\n    compileOptions {\n",
+              1,
+          )
+          p.write_text(text, encoding="utf-8")
+          print(text)
+          PY
+
+      - name: Compilar APK Release (sin minify, optimizaciones ART activas)
         working-directory: sherpa-onnx/android/SherpaOnnxVadAsr
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleRelease --no-daemon
+          APK="app/build/outputs/apk/release/app-release.apk"
+          test -s "$APK"
+          cp "$APK" "$GITHUB_WORKSPACE/OidoMemoria-HONOR-X6a.apk"
+          ls -lh "$GITHUB_WORKSPACE/OidoMemoria-HONOR-X6a.apk"
+          unzip -v "$GITHUB_WORKSPACE/OidoMemoria-HONOR-X6a.apk" | grep '\.onnx$'
 
-      - name: Publicar APK descargable
+      - name: Publicar APK directo en GitHub Release (tag latest)
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          APK="$GITHUB_WORKSPACE/OidoMemoria-HONOR-X6a.apk"
+          SIZE_MB=$(python3 -c "import os; print(f'{os.path.getsize(\"$APK\") / 1_000_000:.1f}')")
+          SHORT_SHA="${GITHUB_SHA::7}"
+          BUILD_DATE=$(date -u +"%Y-%m-%d %H:%M UTC")
+          NOTES=$(cat <<EOF
+          Compilacion automatica desde \`main\` (\`${SHORT_SHA}\`) — ${BUILD_DATE}
+
+          - **Archivo:** \`OidoMemoria-HONOR-X6a.apk\` (${SIZE_MB} MB, descarga directa sin \`.zip\`)
+          - **Modelo ASR:** FastConformer ES 1424 **FP32** (sin perdida de calidad)
+          - **Optimizaciones aplicadas (0% perdida de calidad):**
+            - \`.onnx\` sin comprimir dentro del APK (\`noCompress 'onnx'\`) para evitar descompresion zlib de ~513 MB en RAM/CPU en cada inicio
+            - Build **Release** (\`debuggable=false\`, sin R8/minify) con optimizaciones ART activas
+            - \`asr_hilos\` por defecto en **4** (nucleos rapidos Cortex-A53 2.2 GHz del Helio G36)
+          EOF
+          )
+          if gh release view latest -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload latest "$APK" --clobber -R "$GITHUB_REPOSITORY"
+            gh release edit latest -R "$GITHUB_REPOSITORY" \
+              --title "Oido Memoria — Último APK (${SHORT_SHA})" \
+              --notes "$NOTES"
+          else
+            gh release create latest "$APK" -R "$GITHUB_REPOSITORY" \
+              --title "Oido Memoria — Último APK (${SHORT_SHA})" \
+              --notes "$NOTES" \
+              --latest
+          fi
+
+      - name: Publicar APK como artifact (solo PRs)
+        if: github.event_name == 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: OidoMemoria-HONOR-X6a
-          path: sherpa-onnx/android/SherpaOnnxVadAsr/app/build/outputs/apk/debug/app-debug.apk
+          path: OidoMemoria-HONOR-X6a.apk

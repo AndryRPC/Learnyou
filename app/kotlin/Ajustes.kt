@@ -47,7 +47,7 @@ object Ajustes {
         Ajuste("tag_prob_gen", "Sonidos del entorno", "Confianza minima (categoria general)", "Para Vehicle o Animal si no hay nada mas especifico.", 0.30f, 0.90f, 0.05f, 0.45f, "", 2),
         Ajuste("tag_cooldown_s", "Sonidos del entorno", "Pausa entre repeticiones", "No repite el mismo sonido antes de este tiempo.", 5f, 60f, 5f, 15f, "s", 0),
         Ajuste("tag_ventana_s", "Sonidos del entorno", "Ventana de analisis", "Segundos de audio analizados cada vez.", 1f, 5f, 1f, 2f, "s", 0),
-        Ajuste("asr_hilos", "Transcripcion", "Hilos de CPU del reconocedor", "Mas hilos aceleran la transcripcion pero gastan bateria.", 1f, 4f, 1f, 2f, "", 0, reinicio = true),
+        Ajuste("asr_hilos", "Transcripcion", "Hilos de CPU del reconocedor", "4 aprovecha los nucleos rapidos (Helio G36); mas hilos gastan mas bateria.", 1f, 4f, 1f, 4f, "", 0, reinicio = true),
         Ajuste("diagnostico", "Diagnostico", "Guardar audio y metricas de cada turno", "Guarda WAV + CSV para revisar que escucho el modelo.", 0f, 1f, 1f, 0f, interruptor = true)
     )
 
