@@ -215,8 +215,9 @@ class LaboratorioActivity : Activity() {
         super.onCreate(savedInstanceState)
         val raiz = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#0B1120"))
+            setBackgroundColor(Color.parseColor(UiTema.BG))
             setPadding(dp(14), dp(18), dp(14), dp(12))
+            fitsSystemWindows = true
         }
         raiz.addView(TextView(this).apply { text = "Laboratorio"; textSize = 22f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.parseColor("#F8FAFC")) })
         raiz.addView(TextView(this).apply { text = "Tu modelo local frente a modelos online"; textSize = 12f; setTextColor(Color.parseColor("#22D3EE")); setPadding(0, 0, 0, dp(8)) })

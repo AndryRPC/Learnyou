@@ -1,6 +1,7 @@
 package com.k2fsa.sherpa.onnx
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Color
@@ -96,7 +97,10 @@ class AjustesActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val scroll = ScrollView(this).apply { setBackgroundColor(Color.parseColor("#0B1120")) }
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor(UiTema.BG))
+            fitsSystemWindows = true
+        }
         val raiz = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(18), dp(14), dp(24)) }
         scroll.addView(raiz)
         raiz.addView(TextView(this).apply {
@@ -121,7 +125,14 @@ class AjustesActivity : Activity() {
         fila.addView(Button(this).apply {
             text = "Restablecer todo"; textSize = 12f; setTextColor(Color.WHITE); background = fondo("#B45309", 8f)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) }
-            setOnClickListener { Ajustes.restablecer(prefs); recreate() }
+            setOnClickListener {
+                AlertDialog.Builder(this@AjustesActivity)
+                    .setTitle("Restablecer ajustes")
+                    .setMessage("¿Volver todos los ajustes a sus valores por defecto?")
+                    .setPositiveButton("Restablecer") { _, _ -> Ajustes.restablecer(prefs); recreate() }
+                    .setNegativeButton("Cancelar", null)
+                    .show()
+            }
         })
         fila.addView(Button(this).apply {
             text = "Volver"; textSize = 12f; setTextColor(Color.WHITE); background = fondo("#475569", 8f)
@@ -171,7 +182,9 @@ class AjustesActivity : Activity() {
         barra.progress = ((Ajustes.valor(prefs, a.clave) - a.min) / a.paso).roundToInt().coerceIn(0, pasos)
         barra.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
-                val v = a.min + progress * a.paso
+                val crudo = a.min + progress * a.paso
+                val escala = Math.pow(10.0, a.decimales.toDouble())
+                val v = ((crudo * escala).roundToInt() / escala).toFloat().coerceIn(a.min, a.max)
                 valorTxt.text = Ajustes.formato(a, v)
                 if (fromUser) prefs.edit().putFloat(a.clave, v).apply()
             }

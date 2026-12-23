@@ -7,7 +7,6 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -53,6 +52,7 @@ object MetricasGlobales {
     @Volatile var personas = 0
     @Volatile var pendientes = 0
     @Volatile var apartadosDb = 0
+    @Volatile var wavsDiagnostico = 0
     @Volatile var ultimoErrorNube = ""
     private val lock = Any()
     private val turnos = LinkedList<TurnoMetrica>()
@@ -109,16 +109,22 @@ object MetricasGlobales {
         sb.append("(RTF mayor a 1.0 = transcribe mas lento que el tiempo real)\n\n")
         sb.append("== HABLANTES ==\nTu: ").append(hablYo.get()).append(" | Otros: ").append(hablOtro.get())
             .append(" | Sin huella: ").append(hablSinHuella.get()).append(" | Personas distintas: ").append(personas).append("\n\n")
-        sb.append("== SONIDOS ==\nEventos de sonido: ").append(eventosSonido.get()).append("\n\n")
+        sb.append("== SONIDOS ==\nEventos de sonido: ").append(eventosSonido.get())
+            .append(" | Ventanas CED: ").append(tagVentanas.get())
+            .append(" (con voz: ").append(tagConVoz.get()).append(")\n")
+            .append("Descartes CED -> RMS bajo: ").append(tagDescRms.get())
+            .append(" | Cola llena: ").append(tagDescCola.get())
+            .append(" | ASR atrasado: ").append(tagDescAsr.get()).append("\n")
+            .append("Descartes ASR (cola llena): ").append(asrDescCola.get()).append("\n\n")
         sb.append("== NUBE ==\nEnviados OK: ").append(enviados.get()).append(" | Apartados (sesion): ").append(apartadosSesion.get())
             .append("\nEn cola: ").append(pendientes).append(" | Apartados guardados: ").append(apartadosDb)
-            .append("\nUltimo envio: ").append(OidoForegroundService.ultimoEnvio).append('\n')
+            .append("\nUltimo envio: ").append(OidoForegroundService.ultimoEnvio)
+            .append("\nRefuerzo: ").append(Refuerzo.estado).append('\n')
         if (ultimoErrorNube.isNotEmpty()) sb.append("Ultimo error: ").append(ultimoErrorNube).append('\n')
         sb.append("\n== DIAGNOSTICO ==\n")
         val ruta = OidoForegroundService.rutaDiagnostico
         if (ruta.isEmpty()) sb.append("Inicia la escucha una vez para crear la carpeta.\n") else {
-            val n = File(ruta).listFiles()?.count { it.name.endsWith(".wav") } ?: 0
-            sb.append("Carpeta: ").append(ruta).append("\nWAV guardados: ").append(n).append("\nCSV: metricas_diagnostico.csv\n")
+            sb.append("Carpeta: ").append(ruta).append("\nWAV guardados: ").append(wavsDiagnostico).append("\nCSV: metricas_diagnostico.csv\n")
         }
         sb.append("\n== ULTIMOS TURNOS ==\n")
         val lista = ultimosTurnos()
@@ -135,20 +141,33 @@ object MetricasGlobales {
 class MetricasActivity : Activity() {
     private lateinit var contenido: TextView
     private val handler = Handler(Looper.getMainLooper())
+    private var tick = 0
     private val refresco = object : Runnable {
-        override fun run() { contenido.text = MetricasGlobales.resumenTexto(); handler.postDelayed(this, 1000L) }
+        override fun run() {
+            if (tick % 3 == 0) {
+                val ruta = OidoForegroundService.rutaDiagnostico
+                if (ruta.isNotEmpty()) {
+                    Thread {
+                        val n = try { synchronized(LabStorageLock) { File(ruta).listFiles()?.count { it.name.endsWith(".wav") } ?: 0 } } catch (_: Throwable) { 0 }
+                        MetricasGlobales.wavsDiagnostico = n
+                    }.start()
+                }
+            }
+            tick++
+            contenido.text = MetricasGlobales.resumenTexto()
+            handler.postDelayed(this, 1000L)
+        }
     }
-    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
-    private fun fondo(color: String, r: Float) = GradientDrawable().apply {
-        setColor(Color.parseColor(color)); cornerRadius = r * resources.displayMetrics.density
-    }
+    private fun dp(v: Int): Int = UiTema.dp(this, v)
+    private fun fondo(color: String, r: Float) = UiTema.fondo(this, color, r)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val raiz = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#0B1120"))
+            setBackgroundColor(Color.parseColor(UiTema.BG))
             setPadding(dp(14), dp(18), dp(14), dp(12))
+            fitsSystemWindows = true
         }
         raiz.addView(TextView(this).apply {
             text = "Metricas en vivo"; textSize = 20f; typeface = Typeface.DEFAULT_BOLD
@@ -166,9 +185,10 @@ class MetricasActivity : Activity() {
         scroll.addView(contenido)
         raiz.addView(scroll)
         val fila = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(10), 0, 0) }
-        fun boton(t: String, c: String, a: () -> Unit) = Button(this).apply {
+        fun boton(t: String, c: String, margenDer: Boolean = true, a: () -> Unit) = Button(this).apply {
             text = t; textSize = 12f; setTextColor(Color.WHITE); background = fondo(c, 8f)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) }
+            minHeight = dp(40)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { if (margenDer) rightMargin = dp(6) }
             setOnClickListener { a() }
         }
         fila.addView(boton("Copiar", "#2563EB") {
@@ -178,7 +198,7 @@ class MetricasActivity : Activity() {
         })
         fila.addView(boton("Reiniciar", "#B45309") { MetricasGlobales.reiniciar(); contenido.text = MetricasGlobales.resumenTexto() })
         fila.addView(boton("Laboratorio", "#7C3AED") { startActivity(Intent(this, LaboratorioActivity::class.java)) })
-        fila.addView(boton("Volver", "#475569") { finish() })
+        fila.addView(boton("Volver", "#475569", margenDer = false) { finish() })
         raiz.addView(fila)
         setContentView(raiz)
     }

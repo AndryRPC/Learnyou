@@ -3,6 +3,7 @@ package com.k2fsa.sherpa.onnx
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -64,17 +65,23 @@ class OidoForegroundService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var workerThread: Thread? = null
+    private var syncThread: Thread? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) { detenerTodo(); stopSelf(); return START_NOT_STICKY }
+        if (intent?.action == ACTION_STOP) {
+            detenerTodo()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) stopForeground(STOP_FOREGROUND_REMOVE) else @Suppress("DEPRECATION") stopForeground(true)
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (corriendo.compareAndSet(false, true)) {
             ultimoEstado = "Cargando FastConformer ES (int8)..."
             crearCanalNotificacion()
             startForeground(101, construirNotificacion("Escuchando contexto completo..."))
             adquirirWakeLock()
-            workerThread = Thread { buclePrincipalAudio() }.apply { start() }
+            workerThread = Thread({ buclePrincipalAudio() }, "Learnyou-Service").apply { start() }
         }
         return START_STICKY
     }
@@ -211,6 +218,18 @@ class OidoForegroundService : Service() {
                 onEstado = { ultimoEnvio = it }
             )
 
+            // Hilo independiente para sincronizacion de nube: evita congelar metricas/config cuando falla la red.
+            syncThread = Thread({
+                while (corriendo.get() && !Thread.currentThread().isInterrupted) {
+                    try {
+                        sincronizador.sincronizarCola()
+                        MetricasGlobales.pendientes = colaDb.contarPendientes()
+                        MetricasGlobales.apartadosDb = colaDb.contarErrores()
+                    } catch (_: Throwable) {}
+                    try { Thread.sleep(2000L) } catch (_: InterruptedException) { break }
+                }
+            }, "Learnyou-CloudSync").apply { isDaemon = true; start() }
+
             val ctrl = PipelineController(
                 context = this,
                 initialConfig = cfgInicial,
@@ -232,11 +251,8 @@ class OidoForegroundService : Service() {
 
             while (corriendo.get()) {
                 ctrl.actualizarConfig(Ajustes.construirConfig(prefs))
-                sincronizador.sincronizarCola()
                 metricas = ctrl.resumenMetricas()
                 ctrl.volcarMetricas()
-                MetricasGlobales.pendientes = colaDb.contarPendientes()
-                MetricasGlobales.apartadosDb = colaDb.contarErrores()
                 try { Thread.sleep(1000) } catch (_: InterruptedException) { break }
             }
             val err = errorCaptura
@@ -244,6 +260,8 @@ class OidoForegroundService : Service() {
         } catch (e: Throwable) {
             ultimoEstado = "Error: ${e.message}"
         } finally {
+            syncThread?.interrupt()
+            syncThread = null
             captandoVozActiva = false
             gananciaActiva = 1.0f
             val detenido = controller?.stop() ?: true
@@ -268,11 +286,16 @@ class OidoForegroundService : Service() {
 
     private fun adquirirWakeLock() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OidoMemoria::AudioLock").apply { acquire() }
+        // Tope de seguridad de 12 h para evitar wake lock infinito si el servicio quedara huerfano.
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OidoMemoria::AudioLock").apply {
+            acquire(12 * 60 * 60 * 1000L)
+        }
     }
 
     private fun detenerTodo() {
         corriendo.set(false)
+        syncThread?.interrupt()
+        syncThread = null
         captandoVozActiva = false
         gananciaActiva = 1.0f
         ultimoEstado = "Servicio detenido"
@@ -288,13 +311,31 @@ class OidoForegroundService : Service() {
     }
 
     private fun construirNotificacion(texto: String): Notification {
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        else PendingIntent.FLAG_UPDATE_CURRENT
+        val abrirIntent = Intent(this, MainActivity::class.java).apply {
+            this.flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val piAbrir = PendingIntent.getActivity(this, 1, abrirIntent, flags)
+        val stopIntent = Intent(this, OidoForegroundService::class.java).apply { action = ACTION_STOP }
+        val piStop = PendingIntent.getService(this, 2, stopIntent, flags)
+
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
         } else {
             @Suppress("DEPRECATION") Notification.Builder(this)
         }
-        return builder.setContentTitle("Oido Memoria").setContentText(texto)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now).setOngoing(true).build()
+        val actionStop = Notification.Action.Builder(
+            android.R.drawable.ic_media_pause, "Detener", piStop
+        ).build()
+        return builder.setContentTitle("Oido Memoria")
+            .setContentText(texto)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentIntent(piAbrir)
+            .addAction(actionStop)
+            .setOngoing(true)
+            .build()
     }
 
     override fun onDestroy() { detenerTodo(); super.onDestroy() }
