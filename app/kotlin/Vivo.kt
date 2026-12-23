@@ -23,31 +23,50 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.sqrt
 
-/** Guarda clips de 10 s de sonido sin voz (solo con el Laboratorio activado) para analizarlos online. */
+/** Guarda clips de 10 s de sonido mediante bufer circular (solo con el Laboratorio activado) sin perder sonidos breves. */
 object SonidoAmbiente {
     @Volatile var ctx: Context? = null
-    private val buf = ShortArray(160000)
-    private var n = 0
+    private val buf = ShortArray(160000) // 10 s @ 16 kHz en anillo
+    private var writePos = 0
+    private var filled = 0
+    private var muestrasDesdeEval = 0
     private var piso = 1000.0
     private var ultimo = 0L
+    private var ultimoVozMs = 0L
 
     fun recibir(frame: ShortArray) {
         val c = ctx ?: return
-        if (!LaboratorioSync.activo(c) || OidoForegroundService.captandoVozActiva) { n = 0; return }
-        val k = minOf(frame.size, buf.size - n)
-        System.arraycopy(frame, 0, buf, n, k)
-        n += k
-        if (n < buf.size) return
-        n = 0
-        var acc = 0.0
-        for (s in buf) acc += s.toDouble() * s
-        val rms = sqrt(acc / buf.size)
-        piso = minOf(rms, piso * 1.05 + 1.0)
+        if (!LaboratorioSync.activo(c)) return
         val ahora = System.currentTimeMillis()
+        if (OidoForegroundService.captandoVozActiva) ultimoVozMs = ahora
+
+        for (s in frame) {
+            buf[writePos] = s
+            writePos = (writePos + 1) % buf.size
+            if (filled < buf.size) filled++
+        }
+        muestrasDesdeEval += frame.size
+        // Evaluar cada ~2 s con ventana de contexto previo de 10 s
+        if (filled < buf.size || muestrasDesdeEval < 32000) return
+        muestrasDesdeEval = 0
+        if (OidoForegroundService.captandoVozActiva || ahora - ultimoVozMs < 2000L) return
+
+        var acc = 0.0
+        var i = 0
+        while (i < buf.size) {
+            val s = buf[i].toDouble()
+            acc += s * s
+            i += 4
+        }
+        val rms = sqrt(acc / (buf.size / 4))
+        piso = minOf(rms, piso * 1.05 + 1.0)
         val llamativo = rms > maxOf(150.0, piso * 1.8)
         if (ahora - ultimo < 60_000L || (!llamativo && ahora - ultimo < 600_000L)) return
         ultimo = ahora
-        val copia = buf.clone()
+        val copia = ShortArray(buf.size)
+        val tail = buf.size - writePos
+        System.arraycopy(buf, writePos, copia, 0, tail)
+        System.arraycopy(buf, 0, copia, tail, writePos)
         Thread { try { guardar(c, copia, ahora) } catch (_: Throwable) {} }.start()
     }
 

@@ -1,5 +1,7 @@
 package com.k2fsa.sherpa.onnx
 
+import org.json.JSONArray
+import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
@@ -10,7 +12,7 @@ class ColaSincronizador(
     private val tokenProvider: () -> String,
     private val onEstado: (String) -> Unit
 ) {
-    private class RespuestaHttp(val codigo: Int, val detalle: String)
+    private class RespuestaHttp(val codigo: Int, val detalle: String, val retryAfterMs: Long = 0L)
 
     private val isSyncing = AtomicBoolean(false)
     @Volatile private var siguienteIntentoMs = 0L
@@ -31,40 +33,96 @@ class ColaSincronizador(
             var lotes = 0
             while (lotes < 5) {
                 lotes++
-                val pendientes = storage.obtenerPendientes(15)
+                val pendientes = storage.obtenerPendientes(25)
                 if (pendientes.isEmpty()) { fallos = 0; return }
+
+                val arr = JSONArray()
+                val validos = ArrayList<FilaCola>()
+                val porUuid = HashMap<String, FilaCola>()
                 for (fila in pendientes) {
-                    val r = enviar(endpoint, token, fila.payload)
-                    val c = r.codigo
-                    if (c in 200..299) {
-                        storage.marcarSincronizado(fila.rowId)
-                        MetricasGlobales.enviados.incrementAndGet()
-                        fallos = 0
-                        onEstado(resumen("Enviado OK (HTTP $c)"))
-                    } else if (c == 401 || c == 403) {
-                        MetricasGlobales.ultimoErrorNube = "HTTP $c: clave incorrecta"
-                        onEstado(resumen("Clave incorrecta (HTTP $c)"))
-                        programarReintento(30_000L)
-                        return
-                    } else if (c == 408 || c == 429 || c >= 500) {
-                        storage.registrarReintento(fila.rowId)
-                        MetricasGlobales.ultimoErrorNube = "HTTP $c: ${r.detalle}"
-                        onEstado(resumen("Servidor ocupado (HTTP $c)"))
-                        backoff()
-                        return
-                    } else if (c in 400..499) {
-                        storage.marcarErrorPermanente(fila.rowId, "HTTP $c: ${r.detalle}")
+                    try {
+                        val obj = JSONObject(fila.payload)
+                        arr.put(obj)
+                        validos.add(fila)
+                        if (fila.uuid.isNotEmpty()) porUuid[fila.uuid.lowercase()] = fila
+                    } catch (e: Exception) {
+                        storage.marcarErrorPermanente(fila.rowId, "JSON invalido local: ${e.message}")
                         MetricasGlobales.apartadosSesion.incrementAndGet()
-                        MetricasGlobales.ultimoErrorNube = "HTTP $c: ${r.detalle}"
-                        onEstado(resumen("Evento apartado (HTTP $c)"))
-                    } else {
-                        MetricasGlobales.ultimoErrorNube = "Sin red: ${r.detalle}"
-                        onEstado(resumen("Sin red (${r.detalle})"))
-                        backoff()
-                        return
                     }
                 }
-                if (pendientes.size < 15) return
+                if (validos.isEmpty()) continue
+
+                val body = JSONObject().put("eventos", arr).toString()
+                val r = enviar(endpoint, token, body)
+                val c = r.codigo
+                if (c in 200..299) {
+                    val json = try { JSONObject(r.detalle) } catch (_: Exception) { null }
+                    val aceptadosArr = json?.optJSONArray("aceptados")
+                    val rechazadosArr = json?.optJSONArray("rechazados")
+                    if (aceptadosArr != null) {
+                        val okIds = ArrayList<Long>()
+                        for (i in 0 until aceptadosArr.length()) {
+                            porUuid[aceptadosArr.optString(i).lowercase()]?.let { okIds.add(it.rowId) }
+                        }
+                        if (okIds.isNotEmpty()) {
+                            storage.marcarSincronizados(okIds)
+                            MetricasGlobales.enviados.addAndGet(okIds.size.toLong())
+                        }
+                        if (rechazadosArr != null) {
+                            for (i in 0 until rechazadosArr.length()) {
+                                val rec = rechazadosArr.optJSONObject(i) ?: continue
+                                val fila = porUuid[rec.optString("id").lowercase()] ?: continue
+                                storage.marcarErrorPermanente(fila.rowId, rec.optString("error", "rechazado"))
+                                MetricasGlobales.apartadosSesion.incrementAndGet()
+                            }
+                        }
+                    } else {
+                        storage.marcarSincronizados(validos.map { it.rowId })
+                        MetricasGlobales.enviados.addAndGet(validos.size.toLong())
+                    }
+                    fallos = 0
+                    onEstado(resumen("Lote OK (${validos.size})"))
+                } else if (c == 401 || c == 403) {
+                    MetricasGlobales.ultimoErrorNube = "HTTP $c: clave incorrecta"
+                    onEstado(resumen("Clave incorrecta (HTTP $c)"))
+                    programarReintento(30_000L)
+                    return
+                } else if (c == 408 || c == 429 || c >= 500) {
+                    storage.registrarReintentos(validos.map { it.rowId })
+                    MetricasGlobales.ultimoErrorNube = "HTTP $c: ${r.detalle.take(160)}"
+                    onEstado(resumen("Servidor ocupado (HTTP $c)"))
+                    if (r.retryAfterMs > 0L) programarReintento(r.retryAfterMs) else backoff()
+                    return
+                } else if (c in 400..499) {
+                    // Un lote malformado se aisla fila por fila para no perder eventos validos.
+                    if (validos.size > 1) {
+                        for (fila in validos) {
+                            val r1 = enviar(endpoint, token, fila.payload)
+                            if (r1.codigo in 200..299) {
+                                storage.marcarSincronizado(fila.rowId)
+                                MetricasGlobales.enviados.incrementAndGet()
+                            } else if (r1.codigo in 400..499 && r1.codigo != 408 && r1.codigo != 429) {
+                                storage.marcarErrorPermanente(fila.rowId, "HTTP ${r1.codigo}: ${r1.detalle.take(160)}")
+                                MetricasGlobales.apartadosSesion.incrementAndGet()
+                            } else {
+                                storage.registrarReintento(fila.rowId)
+                                backoff()
+                                return
+                            }
+                        }
+                    } else {
+                        storage.marcarErrorPermanente(validos[0].rowId, "HTTP $c: ${r.detalle.take(160)}")
+                        MetricasGlobales.apartadosSesion.incrementAndGet()
+                    }
+                    MetricasGlobales.ultimoErrorNube = "HTTP $c: ${r.detalle.take(160)}"
+                    onEstado(resumen("Evento apartado (HTTP $c)"))
+                } else {
+                    MetricasGlobales.ultimoErrorNube = "Sin red: ${r.detalle}"
+                    onEstado(resumen("Sin red (${r.detalle})"))
+                    backoff()
+                    return
+                }
+                if (pendientes.size < 25) return
             }
         } finally { isSyncing.set(false) }
     }
@@ -75,6 +133,12 @@ class ColaSincronizador(
     private fun backoff() { fallos++; programarReintento(minOf(60_000L, 2_000L shl minOf(fallos, 5))) }
     private fun programarReintento(esperaMs: Long) { siguienteIntentoMs = System.currentTimeMillis() + esperaMs }
 
+    private fun parseRetryAfterMs(conn: HttpURLConnection): Long {
+        val raw = conn.getHeaderField("Retry-After")?.trim() ?: return 0L
+        val secs = raw.toLongOrNull() ?: return 0L
+        return (secs * 1000L).coerceIn(1000L, 10 * 60_000L)
+    }
+
     private fun enviar(endpoint: String, token: String, payload: String): RespuestaHttp {
         var aCerrar: HttpURLConnection? = null
         return try {
@@ -82,7 +146,7 @@ class ColaSincronizador(
             aCerrar = conn
             conn.requestMethod = "POST"
             conn.connectTimeout = 8000
-            conn.readTimeout = 15000
+            conn.readTimeout = 20000
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             conn.setRequestProperty("x-mi-token", token)
@@ -90,7 +154,7 @@ class ColaSincronizador(
             val codigo = conn.responseCode
             val stream = if (codigo >= 400) conn.errorStream else conn.inputStream
             val cuerpo = try { stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: "" } catch (_: Exception) { "" }
-            RespuestaHttp(codigo, cuerpo.take(200))
+            RespuestaHttp(codigo, cuerpo.take(4000), if (codigo == 429) parseRetryAfterMs(conn) else 0L)
         } catch (e: Exception) {
             RespuestaHttp(-1, e.javaClass.simpleName)
         } finally {

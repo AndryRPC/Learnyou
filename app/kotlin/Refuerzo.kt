@@ -4,15 +4,9 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.Application
 import android.content.Context
-import android.graphics.Color
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Bundle
-import android.view.Gravity
-import android.view.View
-import android.view.ViewGroup
-import android.widget.Button
-import android.widget.FrameLayout
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -37,9 +31,7 @@ class RefuerzoApp : Application() {
             }
         }.apply { isDaemon = true }.start()
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
-            override fun onActivityResumed(a: Activity) {
-                if (a is MainActivity) Refuerzo.ponerBoton(a)
-            }
+            override fun onActivityResumed(a: Activity) {}
             override fun onActivityCreated(a: Activity, b: Bundle?) {}
             override fun onActivityStarted(a: Activity) {}
             override fun onActivityPaused(a: Activity) {}
@@ -56,11 +48,13 @@ object Refuerzo {
     private fun prefs(c: Context) = c.getSharedPreferences(Ajustes.PREFS, Context.MODE_PRIVATE)
     fun activo(c: Context) = prefs(c).getBoolean("refuerzo", false)
     private fun soloWifi(c: Context) = prefs(c).getBoolean("refuerzo_wifi", true)
-    private fun tope(c: Context) = prefs(c).getInt("refuerzo_tope", 300)
+    // Tope conservador (50/dia por defecto) para no agotar la cuota gratuita de Groq (100 RPD).
+    private fun tope(c: Context) = prefs(c).getInt("refuerzo_tope", 50)
     private fun hoy() = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
-    private fun usados(c: Context) = if (prefs(c).getString("ref_dia", "") == hoy()) prefs(c).getInt("ref_n", 0) else 0
+    fun usados(c: Context) = if (prefs(c).getString("ref_dia", "") == hoy()) prefs(c).getInt("ref_n", 0) else 0
     private fun dir(c: Context) = File(c.getExternalFilesDir(null) ?: c.filesDir, "diagnostico_audio")
     private fun ambiente(c: Context) = File(c.filesDir, "ambiente_ref").apply { mkdirs() }
+    fun colaAmbiente(c: Context): Int = ambiente(c).listFiles()?.size ?: 0
 
     private fun asegurarDiagnostico(c: Context) {
         if (!prefs(c).getBoolean("diagnostico", false)) prefs(c).edit().putBoolean("diagnostico", true).putBoolean("ref_puso_diag", true).apply()
@@ -73,7 +67,7 @@ object Refuerzo {
             prefs(c).edit().putBoolean("diagnostico", false).putBoolean("ref_puso_diag", false).apply()
     }
 
-    private fun enviar(c: Context, f: File, hablante: String, dur: String, texto: String, decode: String, rtf: String): Boolean {
+    private fun enviar(c: Context, f: File, hablante: String, dur: String, texto: String, decode: String, rtf: String, eventoUuid: String = ""): Boolean {
         val base = (prefs(c).getString("supabase_url", "") ?: "").trim().trimEnd('/')
         val clave = (prefs(c).getString("clave", "") ?: "").trim()
         if (base.isEmpty() || clave.isEmpty()) { estado = "Falta URL o Clave"; return false }
@@ -88,6 +82,7 @@ object Refuerzo {
             con.setRequestProperty("x-decode", decode)
             con.setRequestProperty("x-rtf", rtf)
             con.setRequestProperty("x-texto", URLEncoder.encode(texto.take(1200), "UTF-8"))
+            if (eventoUuid.isNotEmpty()) con.setRequestProperty("x-evento-id", eventoUuid)
             con.outputStream.use { it.write(f.readBytes()) }
             val ok = con.responseCode in 200..299
             if (ok) prefs(c).edit().putString("ref_dia", hoy()).putInt("ref_n", usados(c) + 1).apply()
@@ -98,55 +93,52 @@ object Refuerzo {
 
     fun pasada(c: Context) {
         if (!activo(c)) return
+        // Si el Laboratorio esta activo ya sube los mismos turnos; evita duplicar envios y cuota.
+        if (LaboratorioSync.activo(c)) { estado = "En pausa (Laboratorio activo)"; return }
         asegurarDiagnostico(c)
         val viejo = System.currentTimeMillis() - 48 * 3600_000L
         ambiente(c).listFiles()?.filter { it.lastModified() < viejo }?.forEach { it.delete() }
         val propio = prefs(c).getBoolean("ref_puso_diag", false) && !LaboratorioSync.activo(c)
-        if (propio) dir(c).listFiles { f -> f.name.endsWith(".wav") && f.lastModified() < System.currentTimeMillis() - 6 * 3600_000L }?.forEach { it.delete() }
+        if (propio) synchronized(LabStorageLock) {
+            dir(c).listFiles { f -> f.name.endsWith(".wav") && f.lastModified() < System.currentTimeMillis() - 6 * 3600_000L }?.forEach { it.delete() }
+        }
         val cm = c.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val red = cm.getNetworkCapabilities(cm.activeNetwork ?: return) ?: return
         if (soloWifi(c) && !red.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) { estado = "Esperando Wi-Fi"; return }
         var n = 0
         val registro = File(c.filesDir, "lab_subidos.txt")
-        val hechos = if (registro.exists()) registro.readLines().toHashSet() else hashSetOf<String>()
+        val hechos = synchronized(LabStorageLock) { if (registro.exists()) registro.readLines().toHashSet() else hashSetOf<String>() }
         val csv = File(dir(c), "metricas_diagnostico.csv")
-        if (csv.exists()) for (linea in csv.readLines().drop(1).asReversed()) {
-            if (n >= 8 || usados(c) >= tope(c)) break
-            val p = linea.split(",", limit = 10)
+        val lineas = synchronized(LabStorageLock) { if (csv.exists()) csv.readLines().drop(1) else emptyList() }
+        for (linea in lineas.asReversed()) {
+            if (n >= 4 || usados(c) >= tope(c)) break
+            val p = linea.split(",", limit = 11)
             if (p.size < 10 || p[0] in hechos) continue
             val d = p[2].toFloatOrNull() ?: continue
             val t = p[9].trim().trim('"')
+            val uuid = if (p.size >= 11) p[10].trim() else ""
             if (d < 1f || !(t.isBlank() || d > 12f || (d > 2f && t.length / d < 4f))) continue
             val f = File(dir(c), p[0])
             if (!f.exists()) continue
-            if (!enviar(c, f, p[7], p[2], t, p[3], p[4])) return
-            registro.appendText(p[0] + "\n"); n++
-            if (propio) f.delete()
+            if (!enviar(c, f, p[7], p[2], t, p[3], p[4], uuid)) return
+            synchronized(LabStorageLock) { registro.appendText(p[0] + "\n") }
+            hechos.add(p[0]); n++
+            if (propio) synchronized(LabStorageLock) { f.delete() }
         }
-        for (f in (ambiente(c).listFiles() ?: return).sortedByDescending { it.name }.take(4)) {
+        for (f in (ambiente(c).listFiles() ?: return).sortedByDescending { it.name }.take(2)) {
             if (usados(c) >= tope(c) || !enviar(c, f, "ambiente", "10", "", "0", "0")) return
             f.delete()
         }
     }
 
-    fun ponerBoton(a: Activity) {
-        val previo = a.window.decorView.findViewWithTag<View>("refuerzo") as Button?
-        val b = previo ?: Button(a).apply {
-            tag = "refuerzo"; textSize = 10f; setTextColor(Color.WHITE)
-            setOnClickListener { menu(a) }
-            a.addContentView(this, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.END or Gravity.CENTER_VERTICAL))
-        }
-        b.text = if (activo(a)) "REFUERZO: SÍ" else "REFUERZO: NO"
-        b.setBackgroundColor(Color.parseColor(if (activo(a)) "#059669" else "#475569"))
-    }
-
-    private fun menu(a: Activity) {
-        val pendientes = ambiente(a).listFiles()?.size ?: 0
+    fun abrirMenu(a: Activity, alCambiar: () -> Unit = {}) {
+        val pendientes = colaAmbiente(a)
         val opciones = arrayOf(
             if (activo(a)) "Apagar refuerzo" else "Activar refuerzo (incluye voces de otros)",
             if (soloWifi(a)) "Solo Wi-Fi: SÍ" else "Solo Wi-Fi: NO",
-            "Tope diario: ${tope(a)} clips")
-        AlertDialog.Builder(a).setTitle("Hoy: ${usados(a)} subidos, $pendientes sonidos en cola. $estado")
+            "Tope diario: ${tope(a)} clips (recomendado: 50)")
+        AlertDialog.Builder(a).setTitle("Refuerzo: ${usados(a)}/${tope(a)} hoy · $pendientes en cola")
+            .setMessage(estado)
             .setItems(opciones) { _, i ->
                 when (i) {
                     0 -> {
@@ -154,35 +146,53 @@ object Refuerzo {
                         android.widget.Toast.makeText(a, "Detén e inicia la escucha para aplicar el cambio", android.widget.Toast.LENGTH_LONG).show()
                     }
                     1 -> prefs(a).edit().putBoolean("refuerzo_wifi", !soloWifi(a)).apply()
-                    else -> prefs(a).edit().putInt("refuerzo_tope", when (tope(a)) { 100 -> 300; 300 -> 600; else -> 100 }).apply()
+                    else -> prefs(a).edit().putInt("refuerzo_tope", when (tope(a)) { 50 -> 100; 100 -> 200; else -> 50 }).apply()
                 }
-                ponerBoton(a)
+                alCambiar()
             }.show()
     }
 
-    private val buf = ShortArray(160000)
-    private var n = 0
+    private val buf = ShortArray(160000) // bufer circular de 10 s @ 16 kHz
+    private var writePos = 0
+    private var filled = 0
+    private var muestrasDesdeEval = 0
     private var piso = 1000.0
     private var ultimo = 0L
+    private var ultimoVozMs = 0L
 
     /** Con el Laboratorio activado ya muestrea SonidoAmbiente, así que aquí no se duplica. */
     fun recibir(frame: ShortArray) {
         val c = SonidoAmbiente.ctx ?: return
-        if (!activo(c) || LaboratorioSync.activo(c) || OidoForegroundService.captandoVozActiva) { n = 0; return }
-        val k = minOf(frame.size, buf.size - n)
-        System.arraycopy(frame, 0, buf, n, k)
-        n += k
-        if (n < buf.size) return
-        n = 0
-        var acc = 0.0
-        for (s in buf) acc += s.toDouble() * s
-        val rms = sqrt(acc / buf.size)
-        piso = minOf(rms, piso * 1.05 + 1.0)
+        if (!activo(c) || LaboratorioSync.activo(c)) return
         val ahora = System.currentTimeMillis()
+        if (OidoForegroundService.captandoVozActiva) ultimoVozMs = ahora
+
+        for (s in frame) {
+            buf[writePos] = s
+            writePos = (writePos + 1) % buf.size
+            if (filled < buf.size) filled++
+        }
+        muestrasDesdeEval += frame.size
+        if (filled < buf.size || muestrasDesdeEval < 32000) return
+        muestrasDesdeEval = 0
+        if (OidoForegroundService.captandoVozActiva || ahora - ultimoVozMs < 2000L) return
+
+        var acc = 0.0
+        var i = 0
+        while (i < buf.size) {
+            val s = buf[i].toDouble()
+            acc += s * s
+            i += 4
+        }
+        val rms = sqrt(acc / (buf.size / 4))
+        piso = minOf(rms, piso * 1.05 + 1.0)
         val llamativo = rms > maxOf(150.0, piso * 1.8)
         if (ahora - ultimo < 60_000L || (!llamativo && ahora - ultimo < 600_000L)) return
         ultimo = ahora
-        val copia = buf.clone()
+        val copia = ShortArray(buf.size)
+        val tail = buf.size - writePos
+        System.arraycopy(buf, writePos, copia, 0, tail)
+        System.arraycopy(buf, 0, copia, tail, writePos)
         Thread {
             try {
                 val datos = copia.size * 2

@@ -22,6 +22,9 @@ import java.net.URLEncoder
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
+/** Lock compartido entre SpeechPipelineProcessor, LaboratorioSync y Refuerzo para evitar carreras en diagnostico_audio/ y lab_subidos.txt. */
+object LabStorageLock
+
 /**
  * Toma los turnos que el modo diagnóstico ya guarda (WAV + CSV) y sube una muestra al servidor,
  * donde modelos online los transcriben para compararlos con el modelo local.
@@ -30,7 +33,7 @@ object LaboratorioSync {
     @Volatile var estado = "Sin actividad"
     private val ocupado = AtomicBoolean(false)
 
-    private class Fila(val nombre: String, val dur: Float, val texto: String, val hablante: String, val decodeMs: Int, val rtf: Float)
+    private class Fila(val nombre: String, val dur: Float, val texto: String, val hablante: String, val decodeMs: Int, val rtf: Float, val eventoUuid: String)
 
     private fun prefs(c: Context) = c.getSharedPreferences(Ajustes.PREFS, Context.MODE_PRIVATE)
     fun activo(c: Context): Boolean = prefs(c).getBoolean("lab_activo", false)
@@ -52,8 +55,10 @@ object LaboratorioSync {
     }
 
     private fun subidos(c: Context): MutableSet<String> {
-        val f = registro(c)
-        return if (f.exists()) f.readLines().toMutableSet() else mutableSetOf()
+        return synchronized(LabStorageLock) {
+            val f = registro(c)
+            if (f.exists()) f.readLines().toMutableSet() else mutableSetOf()
+        }
     }
 
     private fun caps(c: Context): NetworkCapabilities? {
@@ -79,21 +84,25 @@ object LaboratorioSync {
         val csv = File(carpeta(c), "metricas_diagnostico.csv")
         if (!csv.exists()) return emptyList()
         val salida = ArrayList<Fila>()
-        for (linea in csv.readLines().drop(1)) {
-            val p = linea.split(",", limit = 10)
+        val lineas = synchronized(LabStorageLock) { if (csv.exists()) csv.readLines() else emptyList() }
+        for (linea in lineas.drop(1)) {
+            val p = linea.split(",", limit = 11)
             if (p.size < 10) continue
             val dur = p[2].toFloatOrNull() ?: continue
-            salida.add(Fila(p[0], dur, p[9].trim().trim('"'), p[7], p[3].toIntOrNull() ?: 0, p[4].toFloatOrNull() ?: 0f))
+            val textoRaw = p[9]
+            val texto = if (p.size >= 11) textoRaw.trim().trim('"') else textoRaw.trim().trim('"')
+            val uuid = if (p.size >= 11) p[10].trim() else ""
+            salida.add(Fila(p[0], dur, texto, p[7], p[3].toIntOrNull() ?: 0, p[4].toFloatOrNull() ?: 0f, uuid))
         }
         return salida
     }
 
     fun resumen(c: Context): String {
         val dir = carpeta(c)
-        val wavs = dir.listFiles { f -> f.name.endsWith(".wav") }?.size ?: 0
+        val wavs = synchronized(LabStorageLock) { dir.listFiles { f -> f.name.endsWith(".wav") }?.size ?: 0 }
         val hechos = subidos(c)
         val pend = leerFilas(c).count { it.nombre !in hechos && File(dir, it.nombre).exists() && elegible(it.nombre, it.dur, it.texto) }
-        return "Audios guardados en el teléfono: $wavs\nSubidos al laboratorio: ${hechos.size}\nPendientes de subir: $pend\nEstado: $estado"
+        return "Audios guardados en el teléfono: $wavs\nSubidos al laboratorio: ${hechos.size}\nPendientes de subir: $pend\nRefuerzo hoy: ${Refuerzo.usados(c)}\nEstado: $estado"
     }
 
     /** Sube un WAV en binario (sin base64) con hasta 3 intentos. Devuelve "" si salió bien o el motivo exacto del fallo. */
@@ -113,6 +122,7 @@ object LaboratorioSync {
                 con.setRequestProperty("x-decode", f.decodeMs.toString())
                 con.setRequestProperty("x-rtf", f.rtf.toString())
                 con.setRequestProperty("x-texto", URLEncoder.encode(f.texto.take(1200), "UTF-8"))
+                if (f.eventoUuid.isNotEmpty()) con.setRequestProperty("x-evento-id", f.eventoUuid)
                 con.outputStream.use { it.write(wav) }
                 val codigo = con.responseCode
                 (if (codigo in 200..299) con.inputStream else con.errorStream)?.close()
@@ -149,7 +159,7 @@ object LaboratorioSync {
                 if (!wav.exists()) continue
                 val r = enviarWav("$base/functions/v1/lab-subir", clave, f, wav.readBytes())
                 if (r.isEmpty()) {
-                    registro(c).appendText(f.nombre + "\n")
+                    synchronized(LabStorageLock) { registro(c).appendText(f.nombre + "\n") }
                     hechos.add(f.nombre)
                     enviados++
                 } else fallo = r

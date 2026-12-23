@@ -41,8 +41,10 @@ data class FilaCola(val rowId: Long, val uuid: String, val payload: String)
 interface LocalQueueStorage {
     fun obtenerPendientes(limite: Int): List<FilaCola>
     fun marcarSincronizado(rowId: Long)
+    fun marcarSincronizados(rowIds: List<Long>) { for (id in rowIds) marcarSincronizado(id) }
     fun marcarErrorPermanente(rowId: Long, detalle: String)
     fun registrarReintento(rowId: Long)
+    fun registrarReintentos(rowIds: List<Long>) { for (id in rowIds) registrarReintento(id) }
     fun contarPendientes(): Int
     fun contarErrores(): Int
 }

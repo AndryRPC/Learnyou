@@ -62,9 +62,19 @@ class SpeechPipelineProcessor(
     private val ejecutorTags = ThreadPoolExecutor(
         1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue<Runnable>(2),
         ThreadFactory { r -> val t = Thread(r, "Learnyou-Tags"); t.priority = Thread.MIN_PRIORITY; t },
-        RejectedExecutionHandler { _, _ -> tagDescCola.incrementAndGet() }
+        RejectedExecutionHandler { _, _ ->
+            tagDescCola.incrementAndGet()
+            MetricasGlobales.tagDescCola.incrementAndGet()
+        }
+    )
+    // Cola dedicada para ASR: desacopla la decodificacion lenta del hilo de captura/VAD.
+    private val ejecutorAsr = ThreadPoolExecutor(
+        1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue<Runnable>(8),
+        ThreadFactory { r -> Thread(r, "Learnyou-ASR") },
+        RejectedExecutionHandler { _, _ -> MetricasGlobales.asrDescCola.incrementAndGet() }
     )
     private val ultimoSonidoTs = HashMap<String, Long>()
+    private var pendientesRuidosos = HashSet<String>()
 
     fun start() {
         if (!isRunning.compareAndSet(false, true)) return
@@ -76,11 +86,13 @@ class SpeechPipelineProcessor(
     fun stop(): Boolean {
         isRunning.set(false)
         val t = workerThread
-        if (t != null) { t.interrupt(); try { t.join(20000) } catch (_: InterruptedException) {} }
+        if (t != null) { t.interrupt(); try { t.join(5000) } catch (_: InterruptedException) {} }
+        ejecutorAsr.shutdownNow()
         ejecutorTags.shutdownNow()
+        try { ejecutorAsr.awaitTermination(5, TimeUnit.SECONDS) } catch (_: InterruptedException) {}
         try { ejecutorTags.awaitTermination(3, TimeUnit.SECONDS) } catch (_: InterruptedException) {}
         workerThread = null
-        return (t == null || !t.isAlive) && ejecutorTags.isTerminated
+        return (t == null || !t.isAlive) && ejecutorTags.isTerminated && ejecutorAsr.isTerminated
     }
 
     private fun bucle() {
@@ -88,7 +100,9 @@ class SpeechPipelineProcessor(
         val sr = cfg0.sampleRate
         val frameMs = maxOf(1, cfg0.frameSamples * 1000 / sr)
         val preRoll = ArrayDeque<FloatArray>()
+        val preRollRaw = ArrayDeque<FloatArray>()
         val activos = ArrayList<FloatArray>()
+        val activosRaw = ArrayList<FloatArray>()
         var enHabla = false
         var segInicioMs = 0L
         var cfgAplicada: PipelineConfig? = null
@@ -122,17 +136,21 @@ class SpeechPipelineProcessor(
 
             for (v in crudos) { if (tagPos < tagBuf.size) tagBuf[tagPos++] = v }
             if (tagPos >= tagBuf.size) {
-                // Antes se exigia lastAsrRtf < 0.80, lo que bloqueaba los sonidos el 65 % del tiempo
-                // (el RTF medio del telefono es 0.74). El clasificador es liviano y corre en su propio
-                // hilo de baja prioridad; solo se frena si la transcripcion esta muy atrasada.
-                if (lastAsrRtf < 1.5f) {
+                if (lastAsrRtf < 1.8f) {
                     if (calcularRms(tagBuf) >= 0.004f) {
                         val copia = tagBuf.copyOf()
                         val conVoz = hablaEnVentanaTag
                         tagVentanas.incrementAndGet()
+                        MetricasGlobales.tagVentanas.incrementAndGet()
                         ejecutorTags.execute { clasificarSonidos(copia, sr, conVoz) }
-                    } else tagDescRms.incrementAndGet()
-                } else tagDescAsr.incrementAndGet()
+                    } else {
+                        tagDescRms.incrementAndGet()
+                        MetricasGlobales.tagDescRms.incrementAndGet()
+                    }
+                } else {
+                    tagDescAsr.incrementAndGet()
+                    MetricasGlobales.tagDescAsr.incrementAndGet()
+                }
                 hablaEnVentanaTag = false
                 tagPos = 0
             }
@@ -141,13 +159,14 @@ class SpeechPipelineProcessor(
                 if (!enHabla) {
                     enHabla = true
                     activos.clear()
+                    activosRaw.clear()
                     while (preRoll.isNotEmpty()) activos.add(preRoll.removeFirst())
+                    while (preRollRaw.isNotEmpty()) activosRaw.add(preRollRaw.removeFirst())
                     segInicioMs = frame.timestampMs - activos.size.toLong() * frameMs
                 }
                 activos.add(voz)
+                if (cfg.diagnosticMode) activosRaw.add(crudos)
                 if (activos.size >= maxSegFrames) {
-                    // Tope de duracion: en vez de cortar en seco, corta en la pausa mas silenciosa
-                    // de los ultimos 3 s y conserva el resto como inicio del turno siguiente.
                     val ventana = minOf(activos.size - 1, maxOf(1, 3000 / frameMs))
                     var mejorIdx = activos.size - 1
                     var mejorRms = Float.MAX_VALUE
@@ -158,25 +177,37 @@ class SpeechPipelineProcessor(
                     val corte = mejorIdx + 1
                     val parte = ArrayList<FloatArray>(activos.subList(0, corte))
                     val resto = ArrayList<FloatArray>(activos.subList(corte, activos.size))
-                    cerrarSegmento(parte, segInicioMs, frameMs, cfg)
-                    activos.clear()
-                    activos.addAll(resto)
+                    val parteRaw = if (cfg.diagnosticMode && activosRaw.size == activos.size) {
+                        ArrayList<FloatArray>(activosRaw.subList(0, corte))
+                    } else null
+                    val restoRaw = if (cfg.diagnosticMode && activosRaw.size == activos.size) {
+                        ArrayList<FloatArray>(activosRaw.subList(corte, activosRaw.size))
+                    } else null
+                    cerrarSegmento(parte, parteRaw, segInicioMs, frameMs, cfg)
+                    activos.clear(); activos.addAll(resto)
+                    activosRaw.clear(); if (restoRaw != null) activosRaw.addAll(restoRaw)
                     segInicioMs += corte.toLong() * frameMs
                 }
             } else {
                 if (enHabla) {
                     activos.add(voz)
-                    cerrarSegmento(activos, segInicioMs, frameMs, cfg)
-                    activos.clear(); enHabla = false; preRoll.clear()
+                    if (cfg.diagnosticMode) activosRaw.add(crudos)
+                    val rawCopia = if (cfg.diagnosticMode && activosRaw.size == activos.size) ArrayList(activosRaw) else null
+                    cerrarSegmento(ArrayList(activos), rawCopia, segInicioMs, frameMs, cfg)
+                    activos.clear(); activosRaw.clear(); enHabla = false; preRoll.clear(); preRollRaw.clear()
                 } else if (maxPreFrames > 0) {
                     while (preRoll.size >= maxPreFrames) preRoll.removeFirst()
                     preRoll.addLast(voz)
+                    if (cfg.diagnosticMode) {
+                        while (preRollRaw.size >= maxPreFrames) preRollRaw.removeFirst()
+                        preRollRaw.addLast(crudos)
+                    } else if (preRollRaw.isNotEmpty()) preRollRaw.clear()
                 }
             }
         }
     }
 
-    private fun cerrarSegmento(frames: List<FloatArray>, startMs: Long, frameMs: Int, cfg: PipelineConfig) {
+    private fun cerrarSegmento(frames: List<FloatArray>, rawFrames: List<FloatArray>?, startMs: Long, frameMs: Int, cfg: PipelineConfig) {
         try {
             val umbralSilencio = (pisoRuido * gananciaActual * 1.30f).coerceAtLeast(cfg.compuertaMin)
             val postFrames = maxOf(1, cfg.postRollMs / frameMs)
@@ -189,7 +220,14 @@ class SpeechPipelineProcessor(
             val muestras = unir(frames, fin)
             if (muestras.size < (cfg.sampleRate * cfg.durMinSegSec).toInt()) return
             if (calcularRms(muestras) < umbralSilencio) return
-            procesarSegmento(muestras, startMs, cfg)
+            val rawMuestras = if (rawFrames != null && rawFrames.size >= fin) unir(rawFrames, fin) else null
+            ejecutorAsr.execute {
+                try { procesarSegmento(muestras, rawMuestras, startMs, cfg) }
+                catch (t: Throwable) {
+                    asrOcupado = false
+                    listener.onEstado("Error procesando turno: ${t.message}")
+                }
+            }
         } catch (t: Throwable) {
             asrOcupado = false
             listener.onEstado("Error procesando turno: ${t.message}")
@@ -199,12 +237,15 @@ class SpeechPipelineProcessor(
     private fun entornoVigente(): String =
         if (System.currentTimeMillis() - lastEnvironmentTsMs > 60_000L) "Interior / sin evento reciente" else lastEnvironmentTag
 
-    private fun procesarSegmento(samples: FloatArray, startMs: Long, cfg: PipelineConfig) {
+    private fun procesarSegmento(samples: FloatArray, rawSamples: FloatArray?, startMs: Long, cfg: PipelineConfig) {
         val sr = cfg.sampleRate
         val piezas = if (cfg.splitSpeakers) dividirPorHablante(samples, cfg) else listOf(PiezaAudio(0, samples))
         for (pieza in piezas) {
             if (!isRunning.get()) return
             val muestras = pieza.muestras
+            val rawPieza = if (rawSamples != null && pieza.offset + muestras.size <= rawSamples.size) {
+                rawSamples.copyOfRange(pieza.offset, pieza.offset + muestras.size)
+            } else null
             val durSec = muestras.size.toFloat() / sr
             val inicioMs = startMs + pieza.offset * 1000L / sr
             val finMs = inicioMs + (durSec * 1000f).toLong()
@@ -219,7 +260,13 @@ class SpeechPipelineProcessor(
             val rtf = if (durSec > 0f) (decodeMs / 1000f) / durSec else 0f
             lastAsrRtf = if (lastAsrRtf == 0f) rtf else lastAsrRtf * 0.6f + rtf * 0.4f
 
-            if (cfg.diagnosticMode) guardarDiagnostico(muestras, cfg, durSec, decodeMs, rtf, match, texto)
+            val eventoUuid = UUID.randomUUID().toString()
+            if (cfg.diagnosticMode) {
+                // Enviar audio crudo sin AGC al Laboratorio cuando este disponible para no sesgar comparaciones.
+                val paraLab = rawPieza ?: muestras
+                val usaAgcLab = if (rawPieza != null) false else cfg.useAgc
+                guardarDiagnostico(paraLab, cfg, usaAgcLab, durSec, decodeMs, rtf, match, texto, eventoUuid)
+            }
 
             val valido = esTranscripcionValida(texto)
             MetricasGlobales.registrarTurno(TurnoMetrica(horaCorta(), durSec, decodeMs, rtf, match.hablante, match.persona, valido, texto))
@@ -242,7 +289,7 @@ class SpeechPipelineProcessor(
             } catch (_: Throwable) {}
 
             listener.onEvento(EventoColaLocal(
-                uuid = UUID.randomUUID().toString(), tipo = "voz", hablante = match.hablante,
+                uuid = eventoUuid, tipo = "voz", hablante = match.hablante,
                 confianzaHablante = match.similitud, persona = match.persona, texto = texto,
                 sonidos = emptyList(), entorno = entornoVigente(), metricasJson = mj.toString(),
                 creadoEnIso = isoDesdeMs(inicioMs)
@@ -315,10 +362,28 @@ class SpeechPipelineProcessor(
 
     private fun clasificarSonidos(audio: FloatArray, sr: Int, conVoz: Boolean) {
         val bruto = try { envTagEngine.classifyAmbient(audio, sr) } catch (_: Throwable) { return }
-        // Si hubo voz en la ventana, el modelo suele confundir voces suaves con animales u otros sonidos:
-        // solo se aceptan etiquetas con alta confianza.
-        if (conVoz) tagConVoz.incrementAndGet()
-        val detectados = if (conVoz) bruto.filter { it.prob >= 0.60f } else bruto
+        if (conVoz) {
+            tagConVoz.incrementAndGet()
+            MetricasGlobales.tagConVoz.incrementAndGet()
+        }
+        // Con voz presente se mantiene deteccion de musica/canto >= 0.45 y solo otros sonidos muy seguros (>= 0.60).
+        val filtrados = if (conVoz) {
+            bruto.filter { (it.nombre in SherpaTagEngine.MUSICA_CLASES && it.prob >= 0.45f) || it.prob >= 0.60f }
+        } else bruto
+
+        // Doble confirmacion en ventanas consecutivas para clases propensas a falsos positivos (p. ej. pasos -> Horse/Clip-clop).
+        val vistosRuidosos = HashSet<String>()
+        val detectados = ArrayList<SonidoDetectado>()
+        for (d in filtrados) {
+            if (d.nombre in SherpaTagEngine.RUIDOSOS_CONFIRMACION && d.prob < 0.62f) {
+                vistosRuidosos.add(d.nombre)
+                if (d.nombre in pendientesRuidosos) detectados.add(d)
+            } else {
+                detectados.add(d)
+            }
+        }
+        pendientesRuidosos = vistosRuidosos
+
         if (detectados.isEmpty()) return
         val entorno = traducirEntorno(detectados[0].nombre)
         lastEnvironmentTag = entorno
@@ -435,33 +500,35 @@ class SpeechPipelineProcessor(
         return AcousticMetrics(rmsDb, calcularPico(muestras), if (durSec > 0f) texto.length / durSec else 0f, durSec)
     }
 
-    private fun guardarDiagnostico(muestras: FloatArray, cfg: PipelineConfig, durSec: Float, decodeMs: Long,
-                                   rtf: Float, match: SpeakerMatch, texto: String) {
+    private fun guardarDiagnostico(muestras: FloatArray, cfg: PipelineConfig, usaAgc: Boolean, durSec: Float, decodeMs: Long,
+                                   rtf: Float, match: SpeakerMatch, texto: String, eventoUuid: String) {
         try {
             val base = context.getExternalFilesDir(null) ?: context.filesDir
             val dir = File(base, "diagnostico_audio")
             if (!dir.exists()) dir.mkdirs()
-            val agcTag = if (cfg.useAgc) "agc1" else "agc0"
+            val agcTag = if (usaAgc) "agc1" else "agc0"
             val wav = File(dir, "seg_${System.currentTimeMillis()}_$agcTag.wav")
             escribirWav16(wav, muestras, cfg.sampleRate)
             val csv = File(dir, "metricas_diagnostico.csv")
             val cabecera = !csv.exists()
-            FileOutputStream(csv, true).bufferedWriter(Charsets.UTF_8).use { w ->
-                if (cabecera) {
-                    w.write("archivo,agc,duracion_s,decode_ms,rtf,perdida_captura_pct,cola_descartada_pct,hablante,persona,transcripcion")
+            synchronized(LabStorageLock) {
+                FileOutputStream(csv, true).bufferedWriter(Charsets.UTF_8).use { w ->
+                    if (cabecera) {
+                        w.write("archivo,agc,duracion_s,decode_ms,rtf,perdida_captura_pct,cola_descartada_pct,hablante,persona,transcripcion,evento_uuid")
+                        w.newLine()
+                    }
+                    val limpio = texto.replace("\"", "'").replace("\n", " ")
+                    w.write(String.format(Locale.US, "%s,%b,%.2f,%d,%.3f,%.2f,%.2f,%s,%d,\"%s\",%s",
+                        wav.name, usaAgc, durSec, decodeMs, rtf,
+                        captureEngine.getCaptureLossPercentage(), captureEngine.getDroppedAudioPercentage(),
+                        match.hablante, match.persona, limpio, eventoUuid))
                     w.newLine()
                 }
-                val limpio = texto.replace("\"", "'").replace("\n", " ")
-                w.write(String.format(Locale.US, "%s,%b,%.2f,%d,%.3f,%.2f,%.2f,%s,%d,\"%s\"",
-                    wav.name, cfg.useAgc, durSec, decodeMs, rtf,
-                    captureEngine.getCaptureLossPercentage(), captureEngine.getDroppedAudioPercentage(),
-                    match.hablante, match.persona, limpio))
-                w.newLine()
-            }
-            val wavs = dir.listFiles { f -> f.name.endsWith(".wav") }
-            if (wavs != null && wavs.size > 300) {
-                wavs.sortBy { it.lastModified() }
-                for (k in 0 until wavs.size - 300) wavs[k].delete()
+                val wavs = dir.listFiles { f -> f.name.endsWith(".wav") }
+                if (wavs != null && wavs.size > 300) {
+                    wavs.sortBy { it.lastModified() }
+                    for (k in 0 until wavs.size - 300) wavs[k].delete()
+                }
             }
         } catch (_: Throwable) {}
     }

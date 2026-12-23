@@ -30,7 +30,7 @@ class SherpaVadEngine(private val vad: Vad) : VadEngine {
         while (!vad.empty()) vad.pop()
         return vad.isSpeechDetected()
     }
-    override fun reset() {}
+    override fun reset() { try { vad.reset() } catch (_: Throwable) {} }
 }
 
 class SherpaAsrEngine(private val recognizer: OfflineRecognizer) : AsrEngine {
@@ -113,19 +113,36 @@ class SherpaTagEngine(
         val stream = tagging.createStream()
         val eventos = try {
             stream.acceptWaveform(samplesFloat, sampleRate)
-            tagging.compute(stream, topK = 8)
+            tagging.compute(stream, topK = 10)
         } finally { stream.release() }
         val pEsp = probEspecifica; val pGen = probGenerica
-        val esp = ArrayList<SonidoDetectado>(); val gen = ArrayList<SonidoDetectado>()
+        val esp = ArrayList<SonidoDetectado>()
+        val gen = ArrayList<SonidoDetectado>()
+        val musica = ArrayList<SonidoDetectado>()
         for (ev in eventos) {
             if (ev.name in IGNORAR) continue
-            if (ev.name in GENERICOS) { if (ev.prob >= pGen) gen.add(SonidoDetectado(ev.name, ev.prob)) }
-            else if (ev.prob >= pEsp) esp.add(SonidoDetectado(ev.name, ev.prob))
+            if (ev.name in MUSICA_CLASES) {
+                if (ev.prob >= pGen) musica.add(SonidoDetectado(ev.name, ev.prob))
+            } else if (ev.name in GENERICOS) {
+                if (ev.prob >= pGen) gen.add(SonidoDetectado(ev.name, ev.prob))
+            } else if (ev.prob >= pEsp) {
+                esp.add(SonidoDetectado(ev.name, ev.prob))
+            }
         }
-        return (if (esp.isNotEmpty()) esp else gen).sortedByDescending { it.prob }.take(3)
+        // No permitir que un sonido especifico (p. ej. un golpe confundido con Horse/Clip-clop)
+        // tape por completo la deteccion de musica en la misma ventana.
+        val base = if (esp.isNotEmpty()) ArrayList(esp) else ArrayList(gen)
+        for (m in musica) {
+            if (base.none { it.nombre == m.nombre }) base.add(m)
+        }
+        return base.sortedByDescending { it.prob }.take(3)
     }
 
     companion object {
+        val RUIDOSOS_CONFIRMACION = setOf(
+            "Horse", "Clip-clop", "Patter", "Gallop", "Animal", "Livestock, farm animals, working animals"
+        )
+        val MUSICA_CLASES = setOf("Music", "Musical instrument", "Singing")
         private val IGNORAR = setOf(
             "Speech", "Silence", "Inside, small room", "Inside, large room or hall", "Inside, public space",
             "White noise", "Static", "Human voice", "Male speech, man speaking", "Female speech, woman speaking",
@@ -134,7 +151,7 @@ class SherpaTagEngine(
         )
         private val GENERICOS = setOf(
             "Vehicle", "Animal", "Insect", "Domestic animals, pets", "Wild animals",
-            "Livestock, farm animals, working animals", "Music", "Musical instrument", "Engine",
+            "Livestock, farm animals, working animals", "Engine",
             "Motor vehicle (road)", "Mechanisms", "Tools", "Domestic sounds, home sounds",
             "Outside, urban or manmade", "Outside, rural or natural", "Environmental noise", "Noise", "Sounds of things"
         )

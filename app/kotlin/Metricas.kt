@@ -30,6 +30,12 @@ object MetricasGlobales {
     val segmentosValidos = AtomicLong(0L)
     val segmentosFiltrados = AtomicLong(0L)
     val eventosSonido = AtomicLong(0L)
+    val tagVentanas = AtomicLong(0L)
+    val tagDescRms = AtomicLong(0L)
+    val tagDescCola = AtomicLong(0L)
+    val tagDescAsr = AtomicLong(0L)
+    val tagConVoz = AtomicLong(0L)
+    val asrDescCola = AtomicLong(0L)
     val hablYo = AtomicLong(0L)
     val hablOtro = AtomicLong(0L)
     val hablSinHuella = AtomicLong(0L)
@@ -53,7 +59,8 @@ object MetricasGlobales {
 
     fun reiniciar() {
         inicioMs.set(System.currentTimeMillis())
-        for (a in listOf(segmentos, segmentosValidos, segmentosFiltrados, eventosSonido, hablYo, hablOtro,
+        for (a in listOf(segmentos, segmentosValidos, segmentosFiltrados, eventosSonido, tagVentanas, tagDescRms,
+            tagDescCola, tagDescAsr, tagConVoz, asrDescCola, hablYo, hablOtro,
             hablSinHuella, enviados, apartadosSesion, sumaDecodeMs, sumaDurMs, maxDecodeMs)) a.set(0L)
         ultimoDecodeMs = 0L; ultimoRtf = 0f; ultimoErrorNube = ""
         synchronized(lock) { turnos.clear() }

@@ -9,11 +9,12 @@ import org.json.JSONObject
 import java.util.UUID
 
 class ColaOfflineDb(context: Context) :
-    SQLiteOpenHelper(context, "cola_memoria.db", null, 2), LocalQueueStorage {
+    SQLiteOpenHelper(context, "cola_memoria.db", null, 3), LocalQueueStorage {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE eventos_pendientes (id INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT NOT NULL, " +
             "estado INTEGER NOT NULL DEFAULT 0, reintentos INTEGER NOT NULL DEFAULT 0, error TEXT)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_eventos_estado_id ON eventos_pendientes(estado, id)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -21,6 +22,9 @@ class ColaOfflineDb(context: Context) :
             db.execSQL("ALTER TABLE eventos_pendientes ADD COLUMN estado INTEGER NOT NULL DEFAULT 0")
             db.execSQL("ALTER TABLE eventos_pendientes ADD COLUMN reintentos INTEGER NOT NULL DEFAULT 0")
             db.execSQL("ALTER TABLE eventos_pendientes ADD COLUMN error TEXT")
+        }
+        if (oldVersion < 3) {
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_eventos_estado_id ON eventos_pendientes(estado, id)")
         }
     }
 
@@ -69,6 +73,19 @@ class ColaOfflineDb(context: Context) :
     }
 
     @Synchronized
+    override fun marcarSincronizados(rowIds: List<Long>) {
+        if (rowIds.isEmpty()) return
+        val db = writableDatabase
+        val placeholders = rowIds.joinToString(",") { "?" }
+        val args = rowIds.map { it.toString() }.toTypedArray()
+        db.beginTransaction()
+        try {
+            db.delete("eventos_pendientes", "id IN ($placeholders)", args)
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+    }
+
+    @Synchronized
     override fun marcarErrorPermanente(rowId: Long, detalle: String) {
         val db = writableDatabase
         val cv = ContentValues()
@@ -82,6 +99,19 @@ class ColaOfflineDb(context: Context) :
     @Synchronized
     override fun registrarReintento(rowId: Long) {
         writableDatabase.execSQL("UPDATE eventos_pendientes SET reintentos = reintentos + 1 WHERE id = ?", arrayOf<Any>(rowId))
+    }
+
+    @Synchronized
+    override fun registrarReintentos(rowIds: List<Long>) {
+        if (rowIds.isEmpty()) return
+        val db = writableDatabase
+        val placeholders = rowIds.joinToString(",") { "?" }
+        val args = rowIds.map { it.toString() }.toTypedArray()
+        db.beginTransaction()
+        try {
+            db.execSQL("UPDATE eventos_pendientes SET reintentos = reintentos + 1 WHERE id IN ($placeholders)", args)
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
     }
 
     @Synchronized
