@@ -10,7 +10,8 @@ class ColaSincronizador(
     private val storage: LocalQueueStorage,
     private val urlProvider: () -> String,
     private val tokenProvider: () -> String,
-    private val onEstado: (String) -> Unit
+    private val onEstado: (String) -> Unit,
+    private val authApplier: ((HttpURLConnection) -> Boolean)? = null
 ) {
     private class RespuestaHttp(val codigo: Int, val detalle: String, val retryAfterMs: Long = 0L)
 
@@ -24,9 +25,9 @@ class ColaSincronizador(
             if (System.currentTimeMillis() < siguienteIntentoMs) return
             val base = urlProvider().trim().trimEnd('/')
             val token = tokenProvider().trim()
-            if (base.isEmpty() || token.isEmpty()) {
+            if (base.isEmpty() || (authApplier == null && token.isEmpty())) {
                 val n = storage.contarPendientes()
-                if (n > 0) onEstado("Falta URL o Clave (en cola: $n)")
+                if (n > 0) onEstado("Falta URL o Clave/Sesión (en cola: $n)")
                 return
             }
             val endpoint = "$base/functions/v1/ingestar-evento"
@@ -149,7 +150,10 @@ class ColaSincronizador(
             conn.readTimeout = 20000
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-            conn.setRequestProperty("x-mi-token", token)
+            val okAuth = authApplier?.invoke(conn) ?: run {
+                if (token.isNotEmpty()) { conn.setRequestProperty("x-mi-token", token); true } else false
+            }
+            if (!okAuth) return RespuestaHttp(401, "Falta sesión o Clave")
             conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
             val codigo = conn.responseCode
             val stream = if (codigo >= 400) conn.errorStream else conn.inputStream

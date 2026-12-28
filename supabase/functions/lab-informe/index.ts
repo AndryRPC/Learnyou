@@ -5,7 +5,12 @@ const serviceKey = env("SUPABASE_SERVICE_ROLE_KEY") || (() => {
   try { return JSON.parse(env("SUPABASE_SECRET_KEYS"))["default"] ?? ""; } catch { return ""; }
 })();
 const sb = createClient(env("SUPABASE_URL"), serviceKey);
-const json = (o: unknown, s = 200) => new Response(JSON.stringify(o), { status: s, headers: { "Content-Type": "application/json" } });
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-token, x-mi-token",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+};
+const json = (o: unknown, s = 200) => new Response(JSON.stringify(o), { status: s, headers: { ...CORS_HEADERS, "Content-Type": "application/json" } });
 const cut = (s: unknown, n: number) => String(s ?? "").replace(/\s+/g, " ").slice(0, n);
 const media = (a: number[]) => a.length ? a.reduce((x, y) => x + y, 0) / a.length : NaN;
 const mediana = (a: number[]) => { if (!a.length) return NaN; const s = [...a].sort((x, y) => x - y); const m = Math.floor(s.length / 2); return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
@@ -45,9 +50,32 @@ function grupo(titulo: string, filas: any[], clave: (m: any) => string, orden: s
   return l.length ? `${titulo}\n${l.join("\n")}` : "";
 }
 
+async function autorizarDual(req: Request, sbClient: any, legacyHeader: string, legacySecret: string): Promise<{ ok: boolean; via?: string; status?: number; msg?: string }> {
+  const auth = req.headers.get("authorization") ?? "";
+  if (auth.toLowerCase().startsWith("bearer ")) {
+    const jwt = auth.slice(7).trim();
+    if (jwt) {
+      try {
+        const { data: uData, error: uErr } = await sbClient.auth.getUser(jwt);
+        if (!uErr && uData?.user?.id) {
+          const { data: owner } = await sbClient.from("app_owners").select("user_id").eq("user_id", uData.user.id).maybeSingle();
+          if (owner?.user_id) return { ok: true, via: "supabase_auth" };
+          return { ok: false, status: 403, msg: "Usuario autenticado pero no autorizado en app_owners" };
+        }
+      } catch { /* fallback a legacy si falla */ }
+    }
+  }
+  const recibido = req.headers.get(legacyHeader) ?? "";
+  if (legacySecret && recibido && safeEq(recibido, legacySecret)) {
+    return { ok: true, via: "legacy_token" };
+  }
+  return { ok: false, status: 401, msg: "No autorizado" };
+}
+
 Deno.serve(async (req) => {
-  const t = env("LEARNYOU_TOKEN");
-  if (!t || !safeEq(req.headers.get("x-token") ?? "", t)) return json({ error: "no autorizado" }, 401);
+  if (req.method === "OPTIONS") return new Response("ok", { headers: CORS_HEADERS });
+  const authRes = await autorizarDual(req, sb, "x-token", env("LEARNYOU_TOKEN"));
+  if (!authRes.ok) return json({ error: authRes.msg ?? "no autorizado" }, authRes.status ?? 401);
   const { data: ms, error } = await sb.from("lab_muestras")
     .select("id,hablante,dur_s,rms_db,texto_local,texto_ref,motor_ref,wer_local_ref,estado,percepcion,error")
     .order("id", { ascending: false }).limit(1500);

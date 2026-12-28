@@ -5,7 +5,34 @@ const serviceKey = env("SUPABASE_SERVICE_ROLE_KEY") || (() => {
   try { return JSON.parse(env("SUPABASE_SECRET_KEYS"))["default"] ?? ""; } catch { return ""; }
 })();
 const sb = createClient(env("SUPABASE_URL"), serviceKey);
-const json = (o: unknown, s = 200) => new Response(JSON.stringify(o), { status: s, headers: { "Content-Type": "application/json" } });
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-token, x-mi-token",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+};
+const json = (o: unknown, s = 200) => new Response(JSON.stringify(o), { status: s, headers: { ...CORS_HEADERS, "Content-Type": "application/json" } });
+
+async function autorizarDual(req: Request, sbClient: any, legacyHeader: string, legacySecret: string): Promise<{ ok: boolean; via?: string; status?: number; msg?: string }> {
+  const auth = req.headers.get("authorization") ?? "";
+  if (auth.toLowerCase().startsWith("bearer ")) {
+    const jwt = auth.slice(7).trim();
+    if (jwt) {
+      try {
+        const { data: uData, error: uErr } = await sbClient.auth.getUser(jwt);
+        if (!uErr && uData?.user?.id) {
+          const { data: owner } = await sbClient.from("app_owners").select("user_id").eq("user_id", uData.user.id).maybeSingle();
+          if (owner?.user_id) return { ok: true, via: "supabase_auth" };
+          return { ok: false, status: 403, msg: "Usuario autenticado pero no autorizado en app_owners" };
+        }
+      } catch { /* fallback a legacy si falla */ }
+    }
+  }
+  const recibido = req.headers.get(legacyHeader) ?? "";
+  if (legacySecret && recibido && safeEq(recibido, legacySecret)) {
+    return { ok: true, via: "legacy_token" };
+  }
+  return { ok: false, status: 401, msg: "No autorizado" };
+}
 const cut = (s: unknown, n = 120) => String(s ?? "").replace(/\s+/g, " ").slice(0, n);
 
 function safeEq(a: string, b: string): boolean {
@@ -300,8 +327,9 @@ async function procesar(m: any) {
 }
 
 Deno.serve(async (req) => {
-  const t = env("LEARNYOU_TOKEN");
-  if (!t || !safeEq(req.headers.get("x-token") ?? "", t)) return json({ error: "no autorizado" }, 401);
+  if (req.method === "OPTIONS") return new Response("ok", { headers: CORS_HEADERS });
+  const authRes = await autorizarDual(req, sb, "x-token", env("LEARNYOU_TOKEN"));
+  if (!authRes.ok) return json({ error: authRes.msg ?? "no autorizado" }, authRes.status ?? 401);
   const { data, error } = await sb.from("lab_muestras")
     .select("id,ruta,hablante,texto_local,intentos,creado_en,evento_uuid")
     .eq("estado", "pendiente")
