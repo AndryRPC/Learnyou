@@ -187,7 +187,7 @@ class AgenteActivity : Activity() {
 
         setContentView(root)
         val conv = prefsRef.getString("conv_actual", "") ?: ""
-        if (conv.isNotEmpty() && tokenGuardado.isNotEmpty() && conectado()) cargarConversacion(conv) else saludo()
+        if (conv.isNotEmpty() && tieneCred && conectado()) cargarConversacion(conv) else saludo()
     }
 
     override fun onDestroy() {
