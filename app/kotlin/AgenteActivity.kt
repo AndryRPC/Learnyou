@@ -3,6 +3,8 @@ package com.k2fsa.sherpa.onnx
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
@@ -17,7 +19,9 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Bundle
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.style.StyleSpan
@@ -25,9 +29,12 @@ import android.text.style.TypefaceSpan
 import android.util.Base64
 import android.view.Gravity
 import android.view.View
-import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.PopupMenu
+import android.widget.Toast
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -50,8 +57,13 @@ class AgenteActivity : Activity() {
     private lateinit var chat: LinearLayout
     private lateinit var entrada: EditText
     private lateinit var tarjetaToken: LinearLayout
-    private lateinit var btnOir: Button
-    private lateinit var btnEnviar: Button
+    private lateinit var btnOir: TextView
+    private lateinit var btnEnviar: TextView
+    private lateinit var sugerencias: HorizontalScrollView
+    private lateinit var btnBajar: TextView
+    private var vacio: View? = null
+    private var pensando: TextView? = null
+    private var turno = 0
     @Volatile private var grabando = false
     @Volatile private var pedirParar = false
     @Volatile private var ocupado = false
@@ -74,19 +86,38 @@ class AgenteActivity : Activity() {
         setOnClickListener { accion() }
     }
 
-    private fun botonChico(t: String, desc: String, color: String, accion: () -> Unit) = Button(this).apply {
-        text = t; contentDescription = desc; textSize = 14f; setTextColor(Color.WHITE); background = fondo(color, 10f)
-        minHeight = dp(44); minWidth = dp(44)
-        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(6) }
+    private fun icono(t: String, desc: String, color: String?, tam: Float, accion: () -> Unit) = TextView(this).apply {
+        text = t; contentDescription = desc; textSize = tam; gravity = Gravity.CENTER
+        setTextColor(Color.WHITE); isClickable = true; isFocusable = true
+        if (color != null) background = fondo(color, 22f)
+        minWidth = dp(44); minHeight = dp(44)
+        setPadding(dp(8), 0, dp(8), 0)
+        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)).apply { leftMargin = dp(4) }
         setOnClickListener { accion() }
     }
 
-    private fun botonCabecera(t: String, desc: String, colorTexto: String, colorFondo: String = "#1E293B", accion: () -> Unit) = Button(this).apply {
-        text = t; contentDescription = desc; textSize = 10.5f; setTextColor(Color.parseColor(colorTexto)); background = fondo(colorFondo, 8f)
-        minHeight = dp(36); minWidth = dp(36)
-        setPadding(dp(8), dp(6), dp(8), dp(6))
-        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(4) }
-        setOnClickListener { accion() }
+    private fun chip(t: String, pregunta: String) = TextView(this).apply {
+        text = t; textSize = 13f; setTextColor(Color.parseColor("#E2E8F0")); gravity = Gravity.CENTER
+        background = fondo("#111827", 18f, "#334155"); isClickable = true; isFocusable = true
+        setPadding(dp(14), dp(8), dp(14), dp(8))
+        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(8) }
+        setOnClickListener { enviarTexto(pregunta) }
+    }
+
+    private fun mostrarMenu(ancla: View) {
+        PopupMenu(this, ancla).apply {
+            menu.add(0, 1, 0, "Conversaciones guardadas")
+            menu.add(0, 2, 1, "Conversación en vivo")
+            menu.add(0, 3, 2, "Token del agente")
+            setOnMenuItemClickListener { item ->
+                when (item.itemId) {
+                    1 -> mostrarChats()
+                    2 -> if (!grabando && !ocupado) Vivo.abrir(this@AgenteActivity)
+                    3 -> tarjetaToken.visibility = if (tarjetaToken.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                }
+                true
+            }
+        }.show()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -94,27 +125,21 @@ class AgenteActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#0B1120"))
-            setPadding(dp(14), dp(18), dp(14), dp(12))
-            fitsSystemWindows = true
+            setPadding(dp(12), dp(8), dp(12), dp(8))
         }
 
-        val cabecera = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, 0, 0, dp(8)) }
-        val titulos = LinearLayout(this).apply {
+        val cabecera = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, 0, 0, dp(6)) }
+        cabecera.addView(icono("←", "Volver", null, 22f) { finish() })
+        cabecera.addView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            addView(TextView(context).apply { text = "Agente"; textSize = 22f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.parseColor("#F8FAFC")) })
-            addView(TextView(context).apply { text = "Requiere internet · Análisis musical local"; textSize = 11f; setTextColor(Color.parseColor("#22D3EE")) })
-        }
-        cabecera.addView(titulos)
-        cabecera.addView(botonCabecera("Vivo", "Abrir conversación en vivo", "#FFFFFF", "#DC2626") {
-            if (!grabando && !ocupado) Vivo.abrir(this)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(8) }
+            addView(TextView(context).apply { text = "Agente"; textSize = 19f; maxLines = 1; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.parseColor("#F8FAFC")) })
+            addView(TextView(context).apply { text = "Requiere internet"; textSize = 11f; maxLines = 1; setTextColor(Color.parseColor("#22D3EE")) })
         })
-        cabecera.addView(botonCabecera("Chats", "Ver conversaciones guardadas", "#E2E8F0") { mostrarChats() })
-        cabecera.addView(botonCabecera("Nueva", "Iniciar nueva conversación", "#E2E8F0") { nuevaConversacion() })
-        cabecera.addView(botonCabecera("Token", "Configurar token del agente", "#E2E8F0") {
-            tarjetaToken.visibility = if (tarjetaToken.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-        })
-        cabecera.addView(botonCabecera("✕", "Cerrar agente", "#FCA5A5") { finish() })
+        cabecera.addView(icono("＋", "Iniciar nueva conversación", null, 22f) { nuevaConversacion() })
+        lateinit var menu: View
+        menu = icono("⋮", "Más opciones", null, 22f) { mostrarMenu(menu) }
+        cabecera.addView(menu)
         root.addView(cabecera)
 
         val tieneCred = SupabaseAuth.tieneCredencialPara(this, "cerebro_token")
@@ -144,48 +169,62 @@ class AgenteActivity : Activity() {
 
         scroll = ScrollView(this).apply {
             isFillViewport = true
-            background = fondo("#111827", 14f, "#334155")
-            setPadding(dp(10), dp(10), dp(10), dp(6))
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+            clipToPadding = false
         }
-        chat = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        chat = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(8), 0, dp(8)) }
         scroll.addView(chat)
-        root.addView(scroll)
-
-        val chips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(8), 0, dp(4)) }
-        chips.addView(boton("Análisis de hoy", "#1E293B", 1.3f, true) {
-            enviarTexto("Haz un análisis amplio y profundo de mi día de hoy: panorama, momentos clave, emociones, pendientes y observaciones. Si hoy no hay datos, analiza el último día con datos.")
-        })
-        chips.addView(boton("Importante", "#1E293B", 1f, true) {
-            enviarTexto("¿Qué fue lo más importante que se dijo en los últimos días y qué tareas o compromisos quedaron pendientes?")
-        })
-        chips.addView(boton("Sonidos", "#1E293B", 1f, false) {
-            enviarTexto("¿Qué sonidos no verbales se detectaron en el último día con datos y cuándo?")
-        })
-        root.addView(chips)
-
-        val filaEntrada = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        entrada = EditText(this).apply {
-            hint = "Pregunta, o pulsa 🎧 para escuchar y medir música"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-            imeOptions = EditorInfo.IME_ACTION_SEND
-            maxLines = 4; textSize = 14f; setTextColor(Color.WHITE); setHintTextColor(Color.parseColor("#64748B"))
-            background = fondo("#111827", 12f, "#334155"); setPadding(dp(12), dp(8), dp(12), dp(8))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setOnEditorActionListener { _, actionId, _ ->
-                if (actionId == EditorInfo.IME_ACTION_SEND) { enviarTexto(text.toString().trim()); true } else false
-            }
+        btnBajar = icono("↓", "Ir al último mensaje", "#334155", 20f) { bajar(true) }.apply {
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(dp(44), dp(44), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(8) }
         }
-        filaEntrada.addView(entrada)
-        btnOir = botonChico("🎧", "Escuchar audio ahora con analizador musical", "#7C3AED") { alternarEscucha() }
-        filaEntrada.addView(btnOir)
-        btnEnviar = botonChico("Enviar", "Enviar pregunta al agente", "#0EA5E9") {
+        scroll.viewTreeObserver.addOnScrollChangedListener {
+            btnBajar.visibility = if (scroll.canScrollVertically(1)) View.VISIBLE else View.GONE
+        }
+        root.addView(FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+            addView(scroll, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+            addView(btnBajar)
+        })
+
+        val chips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        chips.addView(chip("Análisis de hoy", "Haz un análisis amplio y profundo de mi día de hoy: panorama, momentos clave, emociones, pendientes y observaciones. Si hoy no hay datos, analiza el último día con datos."))
+        chips.addView(chip("Lo importante", "¿Qué fue lo más importante que se dijo en los últimos días y qué tareas o compromisos quedaron pendientes?"))
+        chips.addView(chip("Sonidos", "¿Qué sonidos no verbales se detectaron en el último día con datos y cuándo?"))
+        sugerencias = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            setPadding(0, dp(6), 0, dp(6))
+            addView(chips)
+        }
+        root.addView(sugerencias)
+
+        val compositor = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.BOTTOM
+            background = fondo("#111827", 26f, "#334155")
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        entrada = EditText(this).apply {
+            hint = "Escribe al agente…"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            minHeight = dp(44); maxLines = 5; textSize = 15f; setTextColor(Color.WHITE); setHintTextColor(Color.parseColor("#64748B"))
+            background = null; setPadding(dp(14), dp(10), dp(8), dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(s: Editable?) { actualizarBotonEnviar() }
+            })
+        }
+        compositor.addView(entrada)
+        btnOir = icono("🎧", "Escuchar audio ahora con analizador musical", "#1E293B", 15f) { alternarEscucha() }
+        compositor.addView(btnOir)
+        btnEnviar = icono("↑", "Enviar pregunta al agente", "#0EA5E9", 20f) {
             if (ocupado && !grabando) cancelarPeticion() else enviarTexto(entrada.text.toString().trim())
         }
-        filaEntrada.addView(btnEnviar)
-        root.addView(filaEntrada)
+        compositor.addView(btnEnviar)
+        root.addView(compositor)
 
         setContentView(root)
+        actualizarBotonEnviar()
         val conv = prefsRef.getString("conv_actual", "") ?: ""
         if (conv.isNotEmpty() && tieneCred && conectado()) cargarConversacion(conv) else saludo()
     }
@@ -216,27 +255,51 @@ class AgenteActivity : Activity() {
     }
 
     private fun actualizarBotonEnviar() {
-        if (ocupado && !grabando) {
-            btnEnviar.text = "Cancelar"
-            btnEnviar.contentDescription = "Cancelar solicitud en curso"
-            btnEnviar.background = fondo("#B45309", 10f)
-        } else {
-            btnEnviar.text = "Enviar"
-            btnEnviar.contentDescription = "Enviar pregunta al agente"
-            btnEnviar.background = fondo("#0EA5E9", 10f)
-        }
+        val cancelar = ocupado && !grabando
+        btnEnviar.text = if (cancelar) "■" else "↑"
+        btnEnviar.contentDescription = if (cancelar) "Cancelar solicitud en curso" else "Enviar pregunta al agente"
+        btnEnviar.background = fondo(if (cancelar) "#B45309" else "#0EA5E9", 22f)
+        val activo = cancelar || (!grabando && entrada.text.isNotBlank())
+        btnEnviar.isEnabled = activo
+        btnEnviar.alpha = if (activo) 1f else 0.4f
+        sugerencias.visibility = if (!ocupado && !grabando && entrada.text.isEmpty()) View.VISIBLE else View.GONE
     }
 
     private fun cancelarPeticion() {
         cancelado = true
+        turno++
         try { conexionActiva?.disconnect() } catch (_: Throwable) {}
         ocupado = false
         actualizarBotonEnviar()
-        burbuja("Solicitud cancelada.", false)
+        pensando?.let { it.tag = null; it.text = "Solicitud cancelada." }
+        pensando = null
+    }
+
+    /** Puntos animados mientras se espera la respuesta. */
+    private fun animar(v: TextView, base: String) {
+        val marca = Any()
+        v.tag = marca
+        var puntos = 0
+        lateinit var paso: Runnable
+        paso = Runnable {
+            if (destruida.get() || v.tag !== marca || v.parent == null) return@Runnable
+            puntos = puntos % 3 + 1
+            v.text = base + ".".repeat(puntos)
+            v.postDelayed(paso, 450L)
+        }
+        v.text = base
+        v.post(paso)
     }
 
     private fun saludo() {
-        burbuja("Soy tu agente y funciono con internet. Tus conversaciones se guardan: toca Chats para retomar una anterior. Puedo analizar tu día, buscar en la web y escuchar audio nuevo con medición acústica/musical local (notas, Hz, acordes, progresión y BPM): pulsa 🎧 para empezar y ⏹ para analizar.", false)
+        val v = TextView(this).apply {
+            text = "¿En qué te ayudo?\n\nPuedo analizar tu día, buscar en la web y escuchar audio nuevo (toca 🎧 y luego ⏹)."
+            textSize = 16f; gravity = Gravity.CENTER; setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(dp(24), dp(24), dp(24), dp(24))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        vacio = v
+        chat.addView(v)
     }
 
     private fun formatearMarkdown(t: String): CharSequence {
@@ -290,31 +353,50 @@ class AgenteActivity : Activity() {
     }
 
     private fun burbuja(texto: String, usuario: Boolean): TextView {
+        val seguir = usuario || !scroll.canScrollVertically(1)
+        vacio?.let { chat.removeView(it) }
+        vacio = null
         val v = TextView(this).apply {
             text = if (usuario) texto else formatearMarkdown(texto)
-            textSize = 15f; setTextIsSelectable(true)
+            textSize = 15.5f; setTextIsSelectable(true); setLineSpacing(0f, 1.15f)
             setTextColor(Color.parseColor(if (usuario) "#FFFFFF" else "#F8FAFC"))
-            background = if (usuario) fondo("#2563EB", 12f) else fondo("#1E293B", 12f, "#334155")
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-            maxWidth = (resources.displayMetrics.widthPixels * 0.86).toInt()
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            if (usuario) {
+                background = fondo("#2563EB", 18f)
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                maxWidth = (resources.displayMetrics.widthPixels * 0.82).toInt()
+            } else {
+                setPadding(dp(4), dp(4), dp(4), dp(4))
+            }
+            layoutParams = LinearLayout.LayoutParams(if (usuario) LinearLayout.LayoutParams.WRAP_CONTENT else LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 gravity = if (usuario) Gravity.END else Gravity.START
-                bottomMargin = dp(8)
+                bottomMargin = dp(10)
             }
         }
         chat.addView(v)
-        bajar()
+        if (seguir) bajar(true)
         return v
     }
 
-    private fun meta(texto: String) {
-        if (texto.isBlank()) return
-        chat.addView(TextView(this).apply {
-            text = texto; textSize = 10.5f; setTextColor(Color.parseColor("#64748B"))
-            setTextIsSelectable(true)
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) }
+    /** Fila bajo una respuesta: copiar, reintentar y detalle de proveedor/herramientas. */
+    private fun meta(texto: String, origen: TextView? = null, reintentar: String? = null) {
+        if (texto.isBlank() && origen == null) return
+        val fila = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(14) }
+        }
+        fun accion(t: String, alTocar: () -> Unit) = TextView(this).apply {
+            text = t; textSize = 12f; setTextColor(Color.parseColor("#22D3EE")); isClickable = true; isFocusable = true
+            setPadding(dp(4), dp(8), dp(12), dp(8))
+            setOnClickListener { alTocar() }
+        }
+        if (origen != null) fila.addView(accion("Copiar") {
+            (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Agente", origen.text.toString()))
+            Toast.makeText(this, "Copiado", Toast.LENGTH_SHORT).show()
         })
-        bajar()
+        if (reintentar != null) fila.addView(accion("Reintentar") { enviarTexto(reintentar) })
+        fila.addView(TextView(this).apply { text = texto; textSize = 10.5f; setTextColor(Color.parseColor("#64748B")) })
+        val pos = if (origen != null) chat.indexOfChild(origen) else -1
+        if (pos >= 0) chat.addView(fila, pos + 1) else chat.addView(fila)
     }
 
     private fun formatearMetaJson(m: JSONObject?): String {
@@ -342,7 +424,9 @@ class AgenteActivity : Activity() {
         return partes.joinToString(" · ")
     }
 
-    private fun bajar() { scroll.post { scroll.fullScroll(View.FOCUS_DOWN) } }
+    private fun bajar(forzar: Boolean = false) {
+        if (forzar) scroll.post { scroll.smoothScrollTo(0, chat.height) }
+    }
 
     private fun conectado(): Boolean {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -448,13 +532,12 @@ class AgenteActivity : Activity() {
                     return@uiSegura
                 }
                 if (arr.length() == 0) saludo()
+                else bajar(true)
                 for (i in 0 until arr.length()) {
                     val m = arr.getJSONObject(i)
                     val esUsuario = m.optString("rol") == "user"
-                    burbuja(m.optString("contenido"), esUsuario)
-                    if (!esUsuario) {
-                        meta(formatearMetaJson(m.optJSONObject("meta")))
-                    }
+                    val v = burbuja(m.optString("contenido"), esUsuario)
+                    if (!esUsuario) meta(formatearMetaJson(m.optJSONObject("meta")), v)
                 }
             }
         }.start()
@@ -466,19 +549,24 @@ class AgenteActivity : Activity() {
         cancelado = false
         actualizarBotonEnviar()
         burbuja(pregunta, true); entrada.setText("")
-        val b = burbuja("Pensando con calma… (los análisis amplios pueden tardar hasta un par de minutos)", false)
+        val b = burbuja("Pensando", false)
+        pensando = b
+        animar(b, "Pensando")
+        val mio = ++turno
         val cuerpo = JSONObject().put("pregunta", pregunta)
         val conv = prefsRef.getString("conv_actual", "") ?: ""
         if (conv.isNotEmpty()) cuerpo.put("conversacion_id", conv)
         Thread {
             val (ok, j) = llamarHttp("POST", "cerebro", "", cuerpo)
-            uiSegura { terminar(ok, j, b, pregunta) }
+            uiSegura { if (mio == turno) terminar(ok, j, b, pregunta) }
         }.start()
     }
 
     private fun terminar(ok: Boolean, j: JSONObject, b: TextView, pregunta: String) {
         ocupado = false
         actualizarBotonEnviar()
+        b.tag = null
+        pensando = null
         if (cancelado) return
         guardarConv(j)
         val resp = if (ok) j.optString("respuesta", "").ifBlank { "(sin respuesta)" }
@@ -491,7 +579,9 @@ class AgenteActivity : Activity() {
         if (ok) {
             val her = j.optJSONArray("herramientas")
             val lista = if (her != null) (0 until her.length()).joinToString(", ") { her.getString(it) } else ""
-            meta(j.optString("proveedor", "") + if (lista.isNotEmpty()) " · $lista" else "")
+            meta(j.optString("proveedor", "") + if (lista.isNotEmpty()) " · $lista" else "", b)
+        } else {
+            meta("", b, pregunta)
         }
     }
 
@@ -518,6 +608,7 @@ class AgenteActivity : Activity() {
         val b = burbuja("🎧 Escuchando… " + (if (limiteS > 0) "(${limiteS} s)" else "pulsa ⏹ cuando quieras que analice"), false)
         btnOir.text = "⏹ 0:00"
         btnOir.contentDescription = "Detener escucha y analizar"
+        actualizarBotonEnviar()
 
         val debePausar = OidoForegroundService.corriendo.get()
         if (debePausar) {
@@ -632,6 +723,7 @@ class AgenteActivity : Activity() {
                 uiSegura {
                     grabando = false; btnOir.text = "🎧"; btnOir.contentDescription = "Escuchar audio ahora con analizador musical"
                     b.text = "No pude usar el micrófono: ${e.message}"
+                    actualizarBotonEnviar()
                 }
                 return@Thread
             } finally {
@@ -699,7 +791,7 @@ class AgenteActivity : Activity() {
                 partesMeta.add("$proveedorUsado · ${ordenadas.size}/$parte parte(s)")
                 if (errores.isNotEmpty()) partesMeta.add("${errores.size} con error")
                 if (analisisGlobal != null) partesMeta.add("DSP: ${analisisGlobal.resumenCorto()}")
-                meta(partesMeta.joinToString(" · "))
+                meta(partesMeta.joinToString(" · "), b)
             }
         }.start()
     }
