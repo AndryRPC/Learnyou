@@ -80,17 +80,40 @@ object LaboratorioSync {
         return abs(nombre.hashCode()) % 4 == 0 || dur > 12f || (dur > 2f && densidad < 4f)
     }
 
+    fun parseCsvLine(linea: String): List<String> {
+        val out = ArrayList<String>(11)
+        val sb = StringBuilder()
+        var enComillas = false
+        var i = 0
+        while (i < linea.length) {
+            val ch = linea[i]
+            if (ch == '"') {
+                if (enComillas && i + 1 < linea.length && linea[i + 1] == '"') {
+                    sb.append('"'); i++
+                } else {
+                    enComillas = !enComillas
+                }
+            } else if (ch == ',' && !enComillas) {
+                out.add(sb.toString()); sb.setLength(0)
+            } else {
+                sb.append(ch)
+            }
+            i++
+        }
+        out.add(sb.toString())
+        return out
+    }
+
     private fun leerFilas(c: Context): List<Fila> {
         val csv = File(carpeta(c), "metricas_diagnostico.csv")
         if (!csv.exists()) return emptyList()
         val salida = ArrayList<Fila>()
         val lineas = synchronized(LabStorageLock) { if (csv.exists()) csv.readLines() else emptyList() }
         for (linea in lineas.drop(1)) {
-            val p = linea.split(",", limit = 11)
+            val p = parseCsvLine(linea)
             if (p.size < 10) continue
             val dur = p[2].toFloatOrNull() ?: continue
-            val textoRaw = p[9]
-            val texto = if (p.size >= 11) textoRaw.trim().trim('"') else textoRaw.trim().trim('"')
+            val texto = p[9].trim()
             val uuid = if (p.size >= 11) p[10].trim() else ""
             salida.add(Fila(p[0], dur, texto, p[7], p[3].toIntOrNull() ?: 0, p[4].toFloatOrNull() ?: 0f, uuid))
         }
@@ -106,31 +129,35 @@ object LaboratorioSync {
     }
 
     /** Sube un WAV en binario (sin base64) con hasta 3 intentos. Devuelve "" si salió bien o el motivo exacto del fallo. */
-    private fun enviarWav(url: String, clave: String, f: Fila, wav: ByteArray): String {
+    private fun enviarWav(c: Context, url: String, f: Fila, wav: ByteArray): String {
         var ultimo = ""
         for (intento in 1..3) {
+            var con: HttpURLConnection? = null
             try {
-                val con = URL(url).openConnection() as HttpURLConnection
-                con.requestMethod = "POST"; con.connectTimeout = 20000; con.readTimeout = 60000; con.doOutput = true
-                con.setFixedLengthStreamingMode(wav.size)
-                con.setRequestProperty("Content-Type", "audio/wav")
-                con.setRequestProperty("Connection", "close")
-                con.setRequestProperty("x-mi-token", clave)
-                con.setRequestProperty("x-archivo", f.nombre)
-                con.setRequestProperty("x-hablante", f.hablante)
-                con.setRequestProperty("x-dur", f.dur.toString())
-                con.setRequestProperty("x-decode", f.decodeMs.toString())
-                con.setRequestProperty("x-rtf", f.rtf.toString())
-                con.setRequestProperty("x-texto", URLEncoder.encode(f.texto.take(1200), "UTF-8"))
-                if (f.eventoUuid.isNotEmpty()) con.setRequestProperty("x-evento-id", f.eventoUuid)
-                con.outputStream.use { it.write(wav) }
-                val codigo = con.responseCode
-                (if (codigo in 200..299) con.inputStream else con.errorStream)?.close()
+                val conn = URL(url).openConnection() as HttpURLConnection
+                con = conn
+                conn.requestMethod = "POST"; conn.connectTimeout = 20000; conn.readTimeout = 60000; conn.doOutput = true
+                conn.setFixedLengthStreamingMode(wav.size)
+                conn.setRequestProperty("Content-Type", "audio/wav")
+                conn.setRequestProperty("Connection", "close")
+                if (!SupabaseAuth.aplicarAuth(c, conn, "x-mi-token", "clave")) return "Falta sesión o Clave"
+                conn.setRequestProperty("x-archivo", f.nombre)
+                conn.setRequestProperty("x-hablante", f.hablante)
+                conn.setRequestProperty("x-dur", f.dur.toString())
+                conn.setRequestProperty("x-decode", f.decodeMs.toString())
+                conn.setRequestProperty("x-rtf", f.rtf.toString())
+                conn.setRequestProperty("x-texto", URLEncoder.encode(f.texto.take(1200), "UTF-8"))
+                if (f.eventoUuid.isNotEmpty()) conn.setRequestProperty("x-evento-id", f.eventoUuid)
+                conn.outputStream.use { it.write(wav) }
+                val codigo = conn.responseCode
+                (if (codigo in 200..299) conn.inputStream else conn.errorStream)?.close()
                 if (codigo in 200..299) return ""
                 ultimo = "HTTP $codigo"
                 if (codigo in 400..499) return ultimo
             } catch (e: Exception) {
                 ultimo = "${e.javaClass.simpleName}: ${e.message}"
+            } finally {
+                try { con?.disconnect() } catch (_: Exception) {}
             }
             try { Thread.sleep(1500L * intento) } catch (_: InterruptedException) {}
         }
@@ -141,10 +168,8 @@ object LaboratorioSync {
         if (!forzar && !activo(c)) return "Muestreo desactivado"
         if (!ocupado.compareAndSet(false, true)) return "Ya hay una subida en curso"
         try {
-            val p = prefs(c)
-            val base = (p.getString("supabase_url", "") ?: "").trim().trimEnd('/')
-            val clave = (p.getString("clave", "") ?: "").trim()
-            if (base.isEmpty() || clave.isEmpty()) { estado = "Falta URL o Clave"; return estado }
+            val base = SupabaseAuth.urlBase(c)
+            if (base.isEmpty() || !SupabaseAuth.tieneCredencialPara(c, "clave")) { estado = "Falta iniciar sesión o Clave"; return estado }
             if (!hayInternet(c)) { estado = "Sin internet"; return estado }
             if (soloWifi(c) && !enWifi(c)) { estado = "Esperando Wi-Fi (activo solo Wi-Fi)"; return estado }
             val dir = carpeta(c)
@@ -157,7 +182,7 @@ object LaboratorioSync {
                 if (f.nombre in hechos || !elegible(f.nombre, f.dur, f.texto)) continue
                 val wav = File(dir, f.nombre)
                 if (!wav.exists()) continue
-                val r = enviarWav("$base/functions/v1/lab-subir", clave, f, wav.readBytes())
+                val r = enviarWav(c, "$base/functions/v1/lab-subir", f, wav.readBytes())
                 if (r.isEmpty()) {
                     synchronized(LabStorageLock) { registro(c).appendText(f.nombre + "\n") }
                     hechos.add(f.nombre)
@@ -281,21 +306,26 @@ class LaboratorioActivity : Activity() {
     }
 
     private fun verInforme() {
-        val base = (prefsRef.getString("supabase_url", "") ?: "").trim().trimEnd('/')
-        val token = (prefsRef.getString("cerebro_token", "") ?: "").trim()
-        if (base.isEmpty() || token.isEmpty()) {
-            informeTxt.text = "Falta la URL de Supabase (pantalla principal) o el token del agente (se guarda en la pantalla Agente)."
+        val base = SupabaseAuth.urlBase(this)
+        if (base.isEmpty() || !SupabaseAuth.tieneCredencialPara(this, "cerebro_token")) {
+            informeTxt.text = "Inicia sesión en la pantalla principal o guarda el token del agente."
             return
         }
         informeTxt.text = "Cargando informe…"
         Thread {
+            var conn: HttpURLConnection? = null
             val texto = try {
                 val c = URL("$base/functions/v1/lab-informe").openConnection() as HttpURLConnection
-                c.connectTimeout = 15000; c.readTimeout = 60000; c.setRequestProperty("x-token", token)
+                conn = c
+                c.connectTimeout = 15000; c.readTimeout = 60000
+                if (!SupabaseAuth.aplicarAuth(this, c, "x-token", "cerebro_token")) {
+                    return@Thread runOnUiThread { informeTxt.text = "Falta sesión o token del agente." }
+                }
                 val codigo = c.responseCode
                 val cuerpo = (if (codigo in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
                 if (codigo in 200..299) JSONObject(cuerpo).optString("texto", "(vacío)") else "Error HTTP $codigo: $cuerpo"
             } catch (e: Exception) { "No pude cargar el informe: ${e.message}" }
+            finally { try { conn?.disconnect() } catch (_: Exception) {} }
             runOnUiThread { informeTxt.text = texto }
         }.start()
     }

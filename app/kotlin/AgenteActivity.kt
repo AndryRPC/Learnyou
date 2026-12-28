@@ -117,16 +117,17 @@ class AgenteActivity : Activity() {
         cabecera.addView(botonCabecera("✕", "Cerrar agente", "#FCA5A5") { finish() })
         root.addView(cabecera)
 
-        val tokenGuardado = prefsRef.getString("cerebro_token", "") ?: ""
+        val tieneCred = SupabaseAuth.tieneCredencialPara(this, "cerebro_token")
         tarjetaToken = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = fondo("#111827", 12f, "#1F2937")
             setPadding(dp(12), dp(8), dp(12), dp(8))
-            visibility = if (tokenGuardado.isEmpty()) View.VISIBLE else View.GONE
+            visibility = if (tieneCred) View.GONE else View.VISIBLE
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) }
         }
         val inputToken = EditText(this).apply {
-            hint = "Token del agente (LEARNYOU_TOKEN)"; setText(tokenGuardado)
+            hint = "Token del agente (LEARNYOU_TOKEN, opcional si iniciaste sesión)"
+            setText(SecureStore.leer(this@AgenteActivity, "cerebro_token"))
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             textSize = 13f; setTextColor(Color.WHITE); setHintTextColor(Color.parseColor("#64748B"))
         }
@@ -134,9 +135,9 @@ class AgenteActivity : Activity() {
         filaToken.addView(boton("Guardar token", "#2563EB", 1f, false) {
             val tok = inputToken.text.toString().trim()
             if (tok.isEmpty()) { burbuja("El token no puede estar vacío.", false); return@boton }
-            prefsRef.edit().putString("cerebro_token", tok).apply()
+            SecureStore.guardar(this@AgenteActivity, "cerebro_token", tok)
             tarjetaToken.visibility = View.GONE
-            burbuja("Token guardado.", false)
+            burbuja("Token guardado (cifrado en Keystore).", false)
         })
         tarjetaToken.addView(inputToken); tarjetaToken.addView(filaToken)
         root.addView(tarjetaToken)
@@ -186,7 +187,7 @@ class AgenteActivity : Activity() {
 
         setContentView(root)
         val conv = prefsRef.getString("conv_actual", "") ?: ""
-        if (conv.isNotEmpty() && tokenGuardado.isNotEmpty() && conectado()) cargarConversacion(conv) else saludo()
+        if (conv.isNotEmpty() && tieneCred && conectado()) cargarConversacion(conv) else saludo()
     }
 
     override fun onDestroy() {
@@ -351,10 +352,13 @@ class AgenteActivity : Activity() {
     }
 
     private fun listo(): Boolean {
-        val url = prefsRef.getString("supabase_url", "")?.trim() ?: ""
-        val token = prefsRef.getString("cerebro_token", "")?.trim() ?: ""
+        val url = SupabaseAuth.urlBase(this)
         if (url.isEmpty()) { burbuja("Falta la URL de Supabase: guárdala en la pantalla principal.", false); return false }
-        if (token.isEmpty()) { tarjetaToken.visibility = View.VISIBLE; burbuja("Falta el token del agente: pégalo arriba y guárdalo.", false); return false }
+        if (!SupabaseAuth.tieneCredencialPara(this, "cerebro_token")) {
+            tarjetaToken.visibility = View.VISIBLE
+            burbuja("Inicia sesión en la pantalla principal o guarda el token del agente.", false)
+            return false
+        }
         if (!conectado()) {
             burbuja("Sin internet: el agente necesita conexión. La escucha y el guardado siguen funcionando sin internet y todo se sincroniza cuando vuelva.", false)
             return false
@@ -363,15 +367,16 @@ class AgenteActivity : Activity() {
     }
 
     private fun llamarHttp(metodo: String, funcion: String, consulta: String, cuerpo: JSONObject?): Pair<Boolean, JSONObject> {
-        val base = (prefsRef.getString("supabase_url", "") ?: "").trim().trimEnd('/')
-        val token = (prefsRef.getString("cerebro_token", "") ?: "").trim()
+        val base = SupabaseAuth.urlBase(this)
         var conn: HttpURLConnection? = null
         return try {
             val c = URL("$base/functions/v1/$funcion$consulta").openConnection() as HttpURLConnection
             conn = c
             conexionActiva = c
             c.requestMethod = metodo; c.connectTimeout = 15000; c.readTimeout = 150000
-            c.setRequestProperty("x-token", token)
+            if (!SupabaseAuth.aplicarAuth(this, c, "x-token", "cerebro_token")) {
+                return false to JSONObject().put("error", "Falta sesión Auth o token del agente")
+            }
             if (cuerpo != null) {
                 c.doOutput = true
                 c.setRequestProperty("Content-Type", "application/json; charset=utf-8")
@@ -624,7 +629,6 @@ class AgenteActivity : Activity() {
                 }
             } catch (e: Exception) {
                 ejecutor.shutdownNow()
-                if (debePausar) restaurarEscuchaContinua()
                 uiSegura {
                     grabando = false; btnOir.text = "🎧"; btnOir.contentDescription = "Escuchar audio ahora con analizador musical"
                     b.text = "No pude usar el micrófono: ${e.message}"

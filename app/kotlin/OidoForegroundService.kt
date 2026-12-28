@@ -77,6 +77,13 @@ class OidoForegroundService : Service() {
             return START_NOT_STICKY
         }
         if (corriendo.compareAndSet(false, true)) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                ultimoEstado = "Falta permiso de micrófono (RECORD_AUDIO)"
+                corriendo.set(false)
+                stopSelf()
+                return START_NOT_STICKY
+            }
             ultimoEstado = "Cargando FastConformer ES..."
             crearCanalNotificacion()
             startForeground(101, construirNotificacion("Escuchando contexto completo..."))
@@ -213,9 +220,10 @@ class OidoForegroundService : Service() {
 
             val sincronizador = ColaSincronizador(
                 storage = colaDb,
-                urlProvider = { prefs.getString("supabase_url", "") ?: "" },
-                tokenProvider = { prefs.getString("clave", "") ?: "" },
-                onEstado = { ultimoEnvio = it }
+                urlProvider = { SupabaseAuth.urlBase(this) },
+                tokenProvider = { SecureStore.leer(this, "clave") },
+                onEstado = { ultimoEnvio = it },
+                authApplier = { conn -> SupabaseAuth.aplicarAuth(this, conn, "x-mi-token", "clave") }
             )
 
             // Hilo independiente para sincronizacion de nube: evita congelar metricas/config cuando falla la red.
@@ -271,6 +279,7 @@ class OidoForegroundService : Service() {
                 try { recognizer?.release() } catch (_: Exception) {}
                 try { audioTagging?.release() } catch (_: Exception) {}
             }
+            try { colaDb.close() } catch (_: Exception) {}
             corriendo.set(false)
         }
     }

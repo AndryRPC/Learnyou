@@ -70,13 +70,14 @@ class MainActivity : Activity() {
     private val prefsRef: SharedPreferences by lazy { getSharedPreferences(Ajustes.PREFS, Context.MODE_PRIVATE) }
     private val handler = Handler(Looper.getMainLooper())
     @Volatile private var grabandoVoz = false
+    @Volatile private var tieneHuellaCache = false
     private var ultimaVersionRenderizada = -1L
     private var configVisible = true
     private var ventanaAmpliada = false
 
     private val refrescoUi = object : Runnable {
         override fun run() {
-            val tieneHuella = File(filesDir, "mi_voz.vec").exists()
+            val tieneHuella = tieneHuellaCache
             bannerHuella.visibility = if (tieneHuella) View.GONE else View.VISIBLE
             actualizarBotonRefuerzo()
             if (!grabandoVoz) {
@@ -125,6 +126,8 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        SecureStore.migrarLegacy(this)
+        tieneHuellaCache = File(filesDir, "mi_voz.vec").exists()
         val prefs = prefsRef
         configVisible = !OidoForegroundService.corriendo.get()
         ventanaAmpliada = !configVisible
@@ -194,7 +197,7 @@ class MainActivity : Activity() {
             textSize = 12f; setTextColor(Color.parseColor("#FDE68A"))
             background = fondo("#451A03", 8f, "#D97706")
             setPadding(dp(10), dp(7), dp(10), dp(7))
-            visibility = if (File(filesDir, "mi_voz.vec").exists()) View.GONE else View.VISIBLE
+            visibility = if (tieneHuellaCache) View.GONE else View.VISIBLE
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) }
         }
         root.addView(bannerHuella)
@@ -206,29 +209,67 @@ class MainActivity : Activity() {
             setPadding(dp(12), dp(10), dp(12), dp(10))
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) }
         }
-        val inputUrl = EditText(this).apply {
-            hint = "URL Supabase (https://xxxx.supabase.co)"; setText(prefs.getString("supabase_url", ""))
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        val sesionInfo = TextView(this).apply {
+            val correo = SupabaseAuth.emailUsuario(this@MainActivity)
+            text = if (SupabaseAuth.tieneSesion(this@MainActivity)) "Sesión Auth activa: ${correo.ifEmpty { "usuario" }} (cifrada en Keystore)"
+                else "Acceso Supabase Auth (sin secretos en el APK)"
+            textSize = 11.5f
+            setTextColor(Color.parseColor(if (SupabaseAuth.tieneSesion(this@MainActivity)) "#34D399" else "#94A3B8"))
+            setPadding(0, 0, 0, dp(4))
+        }
+        val inputEmail = EditText(this).apply {
+            hint = "Correo Supabase Auth"; setText(SupabaseAuth.emailUsuario(this@MainActivity))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
             textSize = 13f; setTextColor(Color.WHITE); setHintTextColor(Color.parseColor("#64748B"))
         }
-        val inputClave = EditText(this).apply {
-            hint = "Valor de tu secreto Clave"; setText(prefs.getString("clave", ""))
+        val inputPass = EditText(this).apply {
+            hint = "Contraseña Supabase Auth"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             textSize = 13f; setTextColor(Color.WHITE); setHintTextColor(Color.parseColor("#64748B"))
         }
+        val inputUrl = EditText(this).apply {
+            hint = "URL Supabase (https://xxxx.supabase.co)"
+            setText(SupabaseAuth.urlBase(this@MainActivity))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            textSize = 12.5f; setTextColor(Color.WHITE); setHintTextColor(Color.parseColor("#64748B"))
+        }
+        val inputClave = EditText(this).apply {
+            hint = "Clave legacy (opcional si usas Auth)"; setText(SecureStore.leer(this@MainActivity, "clave"))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            textSize = 12.5f; setTextColor(Color.WHITE); setHintTextColor(Color.parseColor("#64748B"))
+        }
         val fila1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(4), 0, dp(4)) }
-        fila1.addView(boton("1. Guardar", "#2563EB", 1f, true) {
-            val urlVal = inputUrl.text.toString().trim().trimEnd('/')
+        fila1.addView(boton("1. Entrar (Auth)", "#2563EB", 1.1f, true) {
+            val urlVal = inputUrl.text.toString().trim().trimEnd('/').ifEmpty { SupabaseAuth.DEFAULT_URL }
+            val emailVal = inputEmail.text.toString().trim()
+            val passVal = inputPass.text.toString()
             val claveVal = inputClave.text.toString().trim()
-            if (!urlVal.startsWith("https://") || claveVal.isEmpty()) {
-                Toast.makeText(this@MainActivity, "Ingresa una URL https:// válida y la Clave.", Toast.LENGTH_LONG).show()
+            if (!urlVal.startsWith("https://")) {
+                Toast.makeText(this@MainActivity, "Ingresa una URL https:// válida.", Toast.LENGTH_LONG).show()
                 return@boton
             }
-            prefs.edit().putString("supabase_url", urlVal).putString("clave", claveVal).apply()
-            OidoForegroundService.ultimoEnvio = "Configuración guardada"
-            Toast.makeText(this@MainActivity, "Configuración guardada", Toast.LENGTH_SHORT).show()
+            prefs.edit().putString("supabase_url", urlVal).apply()
+            if (claveVal.isNotEmpty()) SecureStore.guardar(this@MainActivity, "clave", claveVal)
+            if (emailVal.isNotEmpty() && passVal.isNotEmpty()) {
+                sesionInfo.text = "Iniciando sesión..."
+                Thread {
+                    val (ok, msg) = SupabaseAuth.iniciarSesion(this@MainActivity, emailVal, passVal)
+                    runOnUiThread {
+                        sesionInfo.text = if (ok) "Sesión Auth activa: $emailVal (cifrada en Keystore)" else "Error Auth: $msg"
+                        sesionInfo.setTextColor(Color.parseColor(if (ok) "#34D399" else "#FCA5A5"))
+                        if (ok) {
+                            inputPass.setText("")
+                            OidoForegroundService.ultimoEnvio = "Sesión Auth activa"
+                        }
+                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                    }
+                }.start()
+            } else {
+                OidoForegroundService.ultimoEnvio = "Configuración guardada"
+                Toast.makeText(this@MainActivity, "Configuración guardada", Toast.LENGTH_SHORT).show()
+            }
         })
-        fila1.addView(boton("2. Mi voz (8s)", "#4F46E5", 1f, false) { if (verificarPermisos()) grabarHuellaVocal() })
+        fila1.addView(boton("2. Mi voz (8s)", "#4F46E5", 0.9f, false) { if (verificarPermisos()) grabarHuellaVocal() })
 
         val fila2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(2), 0, 0) }
         fila2.addView(boton("3. Iniciar escucha", "#059669", 1.2f, true) {
@@ -246,6 +287,8 @@ class MainActivity : Activity() {
         fila2.addView(btnRefuerzo)
         actualizarBotonRefuerzo()
 
+        configContainer.addView(sesionInfo)
+        configContainer.addView(inputEmail); configContainer.addView(inputPass)
         configContainer.addView(inputUrl); configContainer.addView(inputClave)
         configContainer.addView(fila1); configContainer.addView(fila2)
         root.addView(configContainer)
@@ -313,8 +356,27 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        tieneHuellaCache = File(filesDir, "mi_voz.vec").exists()
         handler.removeCallbacks(refrescoUi)
+        if (BloqueoApp.necesitaBloqueo(this)) {
+            BloqueoApp.solicitar(
+                this,
+                onOk = { handler.post(refrescoUi) },
+                onFail = { msg -> Toast.makeText(this, msg, Toast.LENGTH_SHORT).show(); finish() }
+            )
+            return
+        }
         handler.post(refrescoUi)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (BloqueoApp.manejarResultado(
+                requestCode, resultCode,
+                onOk = { handler.post(refrescoUi) },
+                onFail = { finish() }
+            )
+        ) return
+        super.onActivityResult(requestCode, resultCode, data)
     }
 
     override fun onPause() {
@@ -446,6 +508,7 @@ class MainActivity : Activity() {
                     dos.writeInt(emb.size)
                     for (v in emb) dos.writeFloat(v)
                 }
+                tieneHuellaCache = true
                 runOnUiThread {
                     grabandoVoz = false
                     OidoForegroundService.ultimoEstado = "Huella guardada. Reinicia la escucha para aplicarla."

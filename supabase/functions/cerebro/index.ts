@@ -66,7 +66,34 @@ function parseRetryAfter(r: Response): number {
   return Number.isFinite(dt) ? Math.max(0, Math.min(dt - Date.now(), 6 * 3600_000)) : 0;
 }
 
-const json = (o: unknown, s = 200) => new Response(JSON.stringify(o), { status: s, headers: { "Content-Type": "application/json" } });
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-token, x-mi-token",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+};
+const json = (o: unknown, s = 200) => new Response(JSON.stringify(o), { status: s, headers: { ...CORS_HEADERS, "Content-Type": "application/json" } });
+
+async function autorizarDual(req: Request, sbClient: any, legacyHeader: string, legacySecret: string): Promise<{ ok: boolean; via?: string; status?: number; msg?: string }> {
+  const auth = req.headers.get("authorization") ?? "";
+  if (auth.toLowerCase().startsWith("bearer ")) {
+    const jwt = auth.slice(7).trim();
+    if (jwt) {
+      try {
+        const { data: uData, error: uErr } = await sbClient.auth.getUser(jwt);
+        if (!uErr && uData?.user?.id) {
+          const { data: owner } = await sbClient.from("app_owners").select("user_id").eq("user_id", uData.user.id).maybeSingle();
+          if (owner?.user_id) return { ok: true, via: "supabase_auth" };
+          return { ok: false, status: 403, msg: "Usuario autenticado pero no autorizado en app_owners" };
+        }
+      } catch { /* fallback a legacy si falla */ }
+    }
+  }
+  const recibido = req.headers.get(legacyHeader) ?? "";
+  if (legacySecret && recibido && safeEq(recibido, legacySecret)) {
+    return { ok: true, via: "legacy_token" };
+  }
+  return { ok: false, status: 401, msg: "No autorizado" };
+}
 const cut = (s: unknown, n = 300) => String(s ?? "").slice(0, n);
 const lim = (x: unknown, d = 20) => Math.min(Math.max(parseInt(String(x)) || d, 1), 40);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -320,10 +347,10 @@ async function probar() {
 }
 
 Deno.serve(async (req) => {
-  const esperado = env("LEARNYOU_TOKEN");
-  if (!esperado) return json({ error: "falta el secreto LEARNYOU_TOKEN" }, 500);
+  if (req.method === "OPTIONS") return new Response("ok", { headers: CORS_HEADERS });
+  const authRes = await autorizarDual(req, sb, "x-token", env("LEARNYOU_TOKEN"));
+  if (!authRes.ok) return json({ error: authRes.msg ?? "no autorizado" }, authRes.status ?? 401);
   const url = new URL(req.url);
-  if (!safeEq(req.headers.get("x-token") ?? "", esperado)) return json({ error: "no autorizado" }, 401);
 
   try {
     if (req.method === "GET") {
@@ -338,7 +365,7 @@ Deno.serve(async (req) => {
         const { data } = await sb.from("mensajes").select("rol,contenido,meta,creado_en").eq("conversacion_id", cid).order("id", { ascending: true }).limit(100);
         return json({ mensajes: data ?? [] });
       }
-      const llaves = Object.keys(Deno.env.toObject()).filter((k) => !/^(SUPABASE_|DENO|SB_)/.test(k)).map((k) => ({ nombre: k, largo: env(k).length }));
+      const llaves = Object.keys(Deno.env.toObject()).filter((k) => !/^(SUPABASE_|DENO|SB_)/.test(k)).map((k) => ({ nombre: k, configurado: Boolean(env(k)) }));
       return json({ secretos: llaves, intentos: intentos().map((p) => `${p.n}/${p.model}`), ...(await memoria()) });
     }
     const b = await req.json();

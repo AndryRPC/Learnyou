@@ -68,27 +68,31 @@ object Refuerzo {
     }
 
     private fun enviar(c: Context, f: File, hablante: String, dur: String, texto: String, decode: String, rtf: String, eventoUuid: String = ""): Boolean {
-        val base = (prefs(c).getString("supabase_url", "") ?: "").trim().trimEnd('/')
-        val clave = (prefs(c).getString("clave", "") ?: "").trim()
-        if (base.isEmpty() || clave.isEmpty()) { estado = "Falta URL o Clave"; return false }
+        val base = SupabaseAuth.urlBase(c)
+        if (base.isEmpty() || !SupabaseAuth.tieneCredencialPara(c, "clave")) { estado = "Falta sesión o Clave"; return false }
+        var con: HttpURLConnection? = null
         return try {
-            val con = URL("$base/functions/v1/lab-subir").openConnection() as HttpURLConnection
-            con.requestMethod = "POST"; con.connectTimeout = 20000; con.readTimeout = 60000; con.doOutput = true
-            con.setRequestProperty("Content-Type", "audio/wav")
-            con.setRequestProperty("x-mi-token", clave)
-            con.setRequestProperty("x-archivo", f.name)
-            con.setRequestProperty("x-hablante", hablante)
-            con.setRequestProperty("x-dur", dur)
-            con.setRequestProperty("x-decode", decode)
-            con.setRequestProperty("x-rtf", rtf)
-            con.setRequestProperty("x-texto", URLEncoder.encode(texto.take(1200), "UTF-8"))
-            if (eventoUuid.isNotEmpty()) con.setRequestProperty("x-evento-id", eventoUuid)
-            con.outputStream.use { it.write(f.readBytes()) }
-            val ok = con.responseCode in 200..299
+            val conn = URL("$base/functions/v1/lab-subir").openConnection() as HttpURLConnection
+            con = conn
+            conn.requestMethod = "POST"; conn.connectTimeout = 20000; conn.readTimeout = 60000; conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "audio/wav")
+            if (!SupabaseAuth.aplicarAuth(c, conn, "x-mi-token", "clave")) { estado = "Falta sesión o Clave"; return false }
+            conn.setRequestProperty("x-archivo", f.name)
+            conn.setRequestProperty("x-hablante", hablante)
+            conn.setRequestProperty("x-dur", dur)
+            conn.setRequestProperty("x-decode", decode)
+            conn.setRequestProperty("x-rtf", rtf)
+            conn.setRequestProperty("x-texto", URLEncoder.encode(texto.take(1200), "UTF-8"))
+            if (eventoUuid.isNotEmpty()) conn.setRequestProperty("x-evento-id", eventoUuid)
+            conn.outputStream.use { it.write(f.readBytes()) }
+            val codigo = conn.responseCode
+            (if (codigo in 200..299) conn.inputStream else conn.errorStream)?.close()
+            val ok = codigo in 200..299
             if (ok) prefs(c).edit().putString("ref_dia", hoy()).putInt("ref_n", usados(c) + 1).apply()
-            estado = if (ok) "Subiendo bien" else "Error HTTP ${con.responseCode}"
+            estado = if (ok) "Subiendo bien" else "Error HTTP $codigo"
             ok
         } catch (e: Exception) { estado = "Error: ${e.message}"; false }
+        finally { try { con?.disconnect() } catch (_: Exception) {} }
     }
 
     fun pasada(c: Context) {
@@ -104,7 +108,9 @@ object Refuerzo {
         }
         val cm = c.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val red = cm.getNetworkCapabilities(cm.activeNetwork ?: return) ?: return
-        if (soloWifi(c) && !red.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) { estado = "Esperando Wi-Fi"; return }
+        if (!red.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) { estado = "Sin internet"; return }
+        val wifiOEth = red.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || red.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        if (soloWifi(c) && !wifiOEth) { estado = "Esperando Wi-Fi"; return }
         var n = 0
         val registro = File(c.filesDir, "lab_subidos.txt")
         val hechos = synchronized(LabStorageLock) { if (registro.exists()) registro.readLines().toHashSet() else hashSetOf<String>() }
@@ -112,10 +118,10 @@ object Refuerzo {
         val lineas = synchronized(LabStorageLock) { if (csv.exists()) csv.readLines().drop(1) else emptyList() }
         for (linea in lineas.asReversed()) {
             if (n >= 4 || usados(c) >= tope(c)) break
-            val p = linea.split(",", limit = 11)
+            val p = LaboratorioSync.parseCsvLine(linea)
             if (p.size < 10 || p[0] in hechos) continue
             val d = p[2].toFloatOrNull() ?: continue
-            val t = p[9].trim().trim('"')
+            val t = p[9].trim()
             val uuid = if (p.size >= 11) p[10].trim() else ""
             if (d < 1f || !(t.isBlank() || d > 12f || (d > 2f && t.length / d < 4f))) continue
             val f = File(dir(c), p[0])

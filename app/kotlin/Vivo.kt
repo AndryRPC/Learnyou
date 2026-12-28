@@ -89,20 +89,29 @@ object SonidoAmbiente {
         val cm = c.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val red = cm.getNetworkCapabilities(cm.activeNetwork ?: return) ?: return
         if (LaboratorioSync.soloWifi(c) && !red.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return
-        val p = c.getSharedPreferences(Ajustes.PREFS, Context.MODE_PRIVATE)
-        val base = (p.getString("supabase_url", "") ?: "").trim().trimEnd('/')
-        val clave = (p.getString("clave", "") ?: "").trim()
-        if (base.isEmpty() || clave.isEmpty()) return
+        val base = SupabaseAuth.urlBase(c)
+        if (base.isEmpty() || !SupabaseAuth.tieneCredencialPara(c, "clave")) return
         for (f in (carpeta(c).listFiles() ?: return).sortedByDescending { it.name }.take(6)) {
-            val con = URL("$base/functions/v1/lab-subir").openConnection() as HttpURLConnection
-            con.requestMethod = "POST"; con.connectTimeout = 20000; con.readTimeout = 60000; con.doOutput = true
-            con.setRequestProperty("Content-Type", "audio/wav")
-            con.setRequestProperty("x-mi-token", clave)
-            con.setRequestProperty("x-archivo", f.name)
-            con.setRequestProperty("x-hablante", "ambiente")
-            con.setRequestProperty("x-dur", "10")
-            con.outputStream.use { it.write(f.readBytes()) }
-            if (con.responseCode in 200..299) f.delete() else break
+            var con: HttpURLConnection? = null
+            val ok = try {
+                val conn = URL("$base/functions/v1/lab-subir").openConnection() as HttpURLConnection
+                con = conn
+                conn.requestMethod = "POST"; conn.connectTimeout = 20000; conn.readTimeout = 60000; conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "audio/wav")
+                if (!SupabaseAuth.aplicarAuth(c, conn, "x-mi-token", "clave")) return
+                conn.setRequestProperty("x-archivo", f.name)
+                conn.setRequestProperty("x-hablante", "ambiente")
+                conn.setRequestProperty("x-dur", "10")
+                conn.outputStream.use { it.write(f.readBytes()) }
+                val code = conn.responseCode
+                (if (code in 200..299) conn.inputStream else conn.errorStream)?.close()
+                code in 200..299
+            } catch (_: Exception) {
+                false
+            } finally {
+                try { con?.disconnect() } catch (_: Exception) {}
+            }
+            if (ok) f.delete() else break
         }
     }
 }
@@ -115,10 +124,11 @@ object Vivo {
     }
 
     fun abrir(a: Activity) {
-        val p = a.getSharedPreferences(Ajustes.PREFS, Context.MODE_PRIVATE)
-        val base = (p.getString("supabase_url", "") ?: "").trim().trimEnd('/')
-        val token = (p.getString("cerebro_token", "") ?: "").trim()
-        if (base.isEmpty() || token.isEmpty()) { Toast.makeText(a, "Falta la URL o el token del agente", Toast.LENGTH_LONG).show(); return }
+        val base = SupabaseAuth.urlBase(a)
+        if (base.isEmpty() || !SupabaseAuth.tieneCredencialPara(a, "cerebro_token")) {
+            Toast.makeText(a, "Inicia sesión o guarda el token del agente primero", Toast.LENGTH_LONG).show()
+            return
+        }
         val escuchaba = OidoForegroundService.corriendo.get()
         if (escuchaba) servicio(a, OidoForegroundService.ACTION_STOP)
         val web = WebView(a)
@@ -131,8 +141,9 @@ object Vivo {
         }, "AndroidVivo")
         web.webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(r: PermissionRequest) {
+                val originOk = r.origin?.toString()?.startsWith("https://learnyou.local") == true
                 val audio = r.resources.filter { it == PermissionRequest.RESOURCE_AUDIO_CAPTURE }.toTypedArray()
-                a.runOnUiThread { if (audio.isNotEmpty()) r.grant(audio) else r.deny() }
+                a.runOnUiThread { if (originOk && audio.isNotEmpty()) r.grant(audio) else r.deny() }
             }
         }
         val raiz = LinearLayout(a).apply {
@@ -159,8 +170,18 @@ object Vivo {
             if (escuchaba) servicio(a, OidoForegroundService.ACTION_START)
         }
         d.show()
-        val html = PAGINA.replace("__BASE__", JSONObject.quote(base)).replace("__TOKEN__", JSONObject.quote(token))
-        web.loadDataWithBaseURL("https://learnyou.local/", html, "text/html", "UTF-8", null)
+        Thread {
+            val jwt = SupabaseAuth.obtenerAccessTokenValido(a)
+            val legacy = SecureStore.leer(a, "cerebro_token")
+            val html = PAGINA
+                .replace("__BASE__", JSONObject.quote(base))
+                .replace("__TOKEN__", JSONObject.quote(legacy))
+                .replace("__JWT__", JSONObject.quote(jwt))
+                .replace("__APIKEY__", JSONObject.quote(SupabaseAuth.PUBLISHABLE_KEY))
+            a.runOnUiThread {
+                if (d.isShowing) web.loadDataWithBaseURL("https://learnyou.local/", html, "text/html", "UTF-8", null)
+            }
+        }.start()
     }
 
     private const val PAGINA = """<meta name="viewport" content="width=device-width,initial-scale=1">
@@ -171,11 +192,11 @@ object Vivo {
 </div>
 <div id="log" style="font-size:14px;line-height:1.45"></div>
 <script>
-var BASE=__BASE__,TOKEN=__TOKEN__,ws,mic,ent,sal,prox=0,fuentes=[],yo='',el='',turnos=[],listo=false,cerrado=false,intento=0,modelos=[],tokenActual='',resumeHandle='',reconectando=false;
+var BASE=__BASE__,TOKEN=__TOKEN__,JWT=__JWT__,APIKEY=__APIKEY__,ws,mic,ent,sal,prox=0,fuentes=[],yo='',el='',turnos=[],listo=false,cerrado=false,intento=0,modelos=[],tokenActual='',resumeHandle='',reconectando=false;
 function est(t){document.getElementById('e').textContent=t}
 function mod(t){document.getElementById('m').textContent=t}
 function linea(q,t){var d=document.createElement('p');d.style.margin='6px 0';d.textContent=q+': '+t;document.getElementById('log').appendChild(d);scrollTo(0,1e9)}
-function api(b){return fetch(BASE+'/functions/v1/vivo',{method:'POST',keepalive:b.accion==='guardar',headers:{'x-token':TOKEN,'content-type':'application/json'},body:JSON.stringify(b)}).then(function(r){return r.json()})}
+function api(b){var h={'content-type':'application/json'};if(JWT){h['Authorization']='Bearer '+JWT;h['apikey']=APIKEY}else{h['x-token']=TOKEN}return fetch(BASE+'/functions/v1/vivo',{method:'POST',keepalive:b.accion==='guardar',headers:h,body:JSON.stringify(b)}).then(function(r){return r.json()})}
 function cerrarTurno(){if(yo){turnos.push({rol:'user',contenido:yo});linea('Tú',yo)}if(el){turnos.push({rol:'assistant',contenido:el});linea('Agente',el)}yo='';el=''}
 function avisarCierre(){try{if(window.AndroidVivo&&AndroidVivo.cerrar)AndroidVivo.cerrar()}catch(x){}}
 function fin(){if(cerrado)return;cerrado=true;cerrarTurno();if(mic)mic.getTracks().forEach(function(t){t.stop()});try{if(ws)ws.close()}catch(x){}

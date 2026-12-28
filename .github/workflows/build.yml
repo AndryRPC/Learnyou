@@ -94,12 +94,22 @@ jobs:
           fi
           ls -l "$PKG"
 
-      - name: Optimizar empaquetado Gradle (noCompress onnx y Release firmado con debug keystore)
+      - name: Optimizar empaquetado Gradle (noCompress onnx, dependenciesInfo off, versionCode incremental y Release firmado)
         run: |
-          python3 - <<'PY'
+          RUN_NUM="${{ github.run_number }}"
+          python3 - "$RUN_NUM" <<'PY'
+          import re, sys
           from pathlib import Path
+          run_num = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 0
           p = Path("sherpa-onnx/android/SherpaOnnxVadAsr/app/build.gradle")
           text = p.read_text(encoding="utf-8")
+
+          text = re.sub(
+              r"versionCode\s+\d+",
+              f"versionCode {20261209 + run_num}",
+              text,
+              count=1,
+          )
 
           target_rel = "minifyEnabled false\n"
           if target_rel not in text:
@@ -115,7 +125,7 @@ jobs:
               raise SystemExit("No se encontro 'compileOptions {' en app/build.gradle")
           text = text.replace(
               target_android,
-              "androidResources {\n        noCompress 'onnx'\n    }\n    compileOptions {\n",
+              "androidResources {\n        noCompress 'onnx'\n    }\n    dependenciesInfo {\n        includeInApk = false\n        includeInBundle = false\n    }\n    compileOptions {\n",
               1,
           )
           p.write_text(text, encoding="utf-8")
